@@ -1,0 +1,17 @@
+# Scheduled macro events that can move the whole market overnight.
+# The scanner flags a candidate's "tomorrow risk" when the next session has a
+# high-impact event. Add CPI, jobs report, PCE dates etc. as they are published.
+# Format: date (YYYY-MM-DD), time_et (HH:MM), name, impact (high|medium)
+#
+# FOMC dates from federalreserve.gov (2027 schedule revised Nov 12, 2026).
+# The Oct 26-27, 2027 meeting has no policy decision.
+
+events:
+  - {date: "2026-12-09", time_et: "14:00", name: "FOMC rate decision", impact: high}
+  - {date: "2027-01-27", time_et: "14:00", name: "FOMC rate decision", impact: high}
+  - {date: "2027-03-17", time_et: "14:00", name: "FOMC rate decision", impact: high}
+  - {date: "2027-04-28", time_et: "14:00", name: "FOMC rate decision", impact: high}
+  - {date: "2027-06-09", time_et: "14:00", name: "FOMC rate decision", impact: high}
+  - {date: "2027-07-28", time_et: "14:00", name: "FOMC rate decision", impact: high}
+  - {date: "2027-09-15", time_et: "14:00", name: "FOMC rate decision", impact: high}
+  - {date: "2027-11-17", time_et: "14:00", name: "FOMC rate decision", impact: high}

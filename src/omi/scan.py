@@ -1,0 +1,300 @@
+"""The closing scan: discover, analyse, score and store today's candidates."""
+from __future__ import annotations
+
+import logging
+import math
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+
+import numpy as np
+import pandas as pd
+
+from .analysis import catalysts as cat_mod
+from .analysis.classify import category, momentum_type
+from .analysis.scoring import (
+    MarketContext,
+    assign_verdicts,
+    build_scorecard,
+    earnings_risk,
+    upcoming_earnings,
+)
+from .analysis.technical import Features, compute_features, session_bars
+from .config import Config
+from .data.models import Profile, Snapshot
+from .storage import Store
+from .timeutil import Calendar, Session, default_calendar_range, to_et
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class ScanResult:
+    run_date: str
+    mode: str
+    session: Session
+    next_session: Session | None
+    now: datetime
+    data_through: datetime | None
+    market: MarketContext
+    rows: list[dict]
+    n_universe: int = 0
+    n_prefiltered: int = 0
+    n_scored: int = 0
+    macro_events: list[str] = field(default_factory=list)
+    earnings_watch: list[str] = field(default_factory=list)
+    correlated: list[tuple[str, str, float]] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+def sector_for(industry: str, mapping: dict[str, str]) -> str | None:
+    ind = (industry or "").lower()
+    for key, etf in mapping.items():
+        if key in ind:
+            return etf
+    return None
+
+
+def load_calendar(md, today) -> Calendar:
+    start, end = default_calendar_range(today)
+    return Calendar(md.calendar(start, end))
+
+
+def get_profiles(symbols: list[str], fund, store: Store) -> dict[str, Profile]:
+    out: dict[str, Profile] = {}
+    for s in symbols:
+        p = store.get_profile(s)
+        if p is None and fund is not None:
+            p = fund.profile(s)
+            if p is not None:
+                store.put_profile(p)
+        if p is not None:
+            out[s] = p
+    return out
+
+
+def market_context(md, cfg: Config, live: dict[str, Snapshot], snaps: dict[str, Snapshot]) -> MarketContext:
+    m = MarketContext()
+
+    def pct(sym: str) -> float | None:
+        s = snaps.get(sym)
+        if not s or not s.prev_close:
+            return None
+        price = s.price
+        lv = live.get(sym)
+        if lv and lv.price:
+            price = lv.price
+        return (price / s.prev_close - 1) * 100 if price else None
+
+    m.spy_pct, m.qqq_pct, m.iwm_pct = pct("SPY"), pct("QQQ"), pct("IWM")
+    m.vixy_pct, m.tlt_pct = pct("VIXY"), pct("TLT")
+    for etf in sorted(set(cfg["sector_etfs"].values())):
+        v = pct(etf)
+        if v is not None:
+            m.sector_pcts[etf] = round(v, 2)
+    return m
+
+
+def macro_events_for(cfg: Config, day) -> list[str]:
+    out = []
+    for e in cfg.events:
+        if str(e.get("date")) == day.isoformat() and e.get("impact", "high") == "high":
+            out.append(f"{e.get('name')} {e.get('time_et', '')} ET".strip())
+    return out
+
+
+def correlations(features: dict[str, Features], symbols: list[str], threshold: float = 0.65) -> list[tuple[str, str, float]]:
+    rets = {s: features[s].daily_returns for s in symbols if features[s].daily_returns is not None}
+    keys = [k for k, v in rets.items() if len(v) >= 15]
+    out = []
+    for i, a in enumerate(keys):
+        for b in keys[i + 1 :]:
+            n = min(len(rets[a]), len(rets[b]))
+            x, y = rets[a].tail(n).to_numpy(), rets[b].tail(n).to_numpy()
+            if np.std(x) == 0 or np.std(y) == 0:
+                continue
+            r = float(np.corrcoef(x, y)[0, 1])
+            if r >= threshold:
+                out.append((a, b, round(r, 2)))
+    return out
+
+
+def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "final") -> ScanResult | None:
+    now = to_et(now)
+    today = now.date()
+    cal = load_calendar(md, today)
+    session = cal.get(today)
+    replay = False
+    if session is None or now < session.open + timedelta(minutes=30):
+        # Weekend, holiday or before the open: replay the last completed session.
+        if mode != "final":
+            log.info("no session in progress; nothing to scan")
+            return None
+        session = cal.previous(today)
+        if session is None:
+            return None
+        replay = True
+        today = session.day
+        now = session.close + timedelta(minutes=1)
+    prev = cal.previous(today)
+    nxt = cal.next(today)
+    f_cfg, u_cfg, d_cfg = cfg["filters"], cfg["universe"], cfg["data"]
+    watch = [s.upper() for s in (u_cfg.get("watchlist") or [])]
+
+    # 1. universe ------------------------------------------------------------
+    universe: set[str] = set(watch)
+    if u_cfg.get("scan_full_market", True):
+        universe |= set(md.assets(u_cfg["exchanges"]))
+    if u_cfg.get("include_movers", True):
+        universe |= set(md.movers(50)) | set(md.most_actives(100))
+    market_syms = list(cfg["market_symbols"]) + sorted(set(cfg["sector_etfs"].values()))
+    log.info("universe: %d symbols", len(universe))
+
+    # 2. snapshot pre-filter (cheap: one call per 200 symbols) ----------------
+    snaps = md.snapshots(sorted(universe | set(market_syms)))
+    pre: list[tuple[str, float]] = []
+    lo, hi = f_cfg["min_pct"] - 1.5, f_cfg["max_pct"] + 3.0
+    for sym in universe:
+        s = snaps.get(sym)
+        if not s or not s.price or not s.prev_close:
+            continue
+        pct = s.pct or 0
+        dv = (s.day_volume or 0) * s.price
+        if sym in watch or (lo <= pct <= hi and s.price >= f_cfg["min_price"] * 0.8 and dv >= f_cfg["min_today_dollar_volume"] * 0.3):
+            pre.append((sym, dv))
+    pre.sort(key=lambda x: (x[0] not in watch, -x[1]))
+    symbols = [s for s, _ in pre[: f_cfg["max_candidates_deep_dive"]]]
+    log.info("pre-filter kept %d symbols", len(symbols))
+    result = ScanResult(
+        run_date=today.isoformat(), mode=mode, session=session, next_session=nxt, now=now,
+        data_through=None, market=MarketContext(), rows=[], n_universe=len(universe), n_prefiltered=len(symbols),
+    )
+    live = {} if replay else md.realtime_prices(sorted(set(symbols) | set(market_syms)))
+    if replay:
+        result.notes.append(f"Run outside market hours: replay of the {today:%a %d %b} session.")
+    result.market = market_context(md, cfg, live, snaps)
+    result.macro_events = macro_events_for(cfg, nxt.day) if nxt else []
+    if not symbols:
+        result.notes.append("No stocks passed the pre-filter today.")
+        return result
+
+    # 3. daily bars (prior sessions only) ------------------------------------
+    d_start = now - timedelta(days=d_cfg["daily_lookback_days"])
+    daily = md.bars(symbols, "1Day", d_start, session.open - timedelta(minutes=1), adjustment="split")
+    daily = {k: v[v["t"].dt.date < today].reset_index(drop=True) for k, v in daily.items()}
+    keep = []
+    for s in symbols:
+        d = daily.get(s)
+        if d is None or len(d) < 15:
+            continue
+        adv = float((d["c"] * d["v"]).tail(20).mean())
+        if s in watch or adv >= f_cfg["min_avg_dollar_volume"]:
+            keep.append(s)
+    symbols = keep
+
+    # 4. intraday bars: today + N prior sessions for relative volume ----------
+    hist_sessions = cal.last_n_before(today, d_cfg["rvol_lookback_sessions"])
+    i_start = hist_sessions[0].open if hist_sessions else session.open
+    intraday = md.bars(symbols, d_cfg["intraday_timeframe"], i_start, min(now, session.close))
+
+    # 5. features -------------------------------------------------------------
+    feats: dict[str, Features] = {}
+    for s in symbols:
+        bars = intraday.get(s)
+        if bars is None or bars.empty:
+            continue
+        today_bars = session_bars(bars, session.open, session.close)
+        hist = {h.open: session_bars(bars, h.open, h.close) for h in hist_sessions}
+        prev_close = float(daily[s]["c"].iloc[-1])
+        lv = live.get(s)
+        live_price = None
+        if lv and lv.price and lv.price_time and (now - lv.price_time) <= timedelta(minutes=20):
+            live_price = lv.price
+        snap = snaps.get(s)
+        spread = snap.spread_bps if snap else None
+        if spread is None and lv is not None:
+            spread = lv.spread_bps
+        f = compute_features(s, today_bars, hist, daily[s], prev_close, live_price, spread, session.open, session.close)
+        if f is None:
+            continue
+        if s in watch or f_cfg["min_pct"] <= f.pct <= f_cfg["max_pct"]:
+            feats[s] = f
+    if feats:
+        result.data_through = max(f.data_through for f in feats.values() if f.data_through)
+
+    # 6. fundamentals, earnings, news ----------------------------------------
+    profiles = get_profiles(sorted(feats), fund, store)
+    if u_cfg.get("exclude_etfs", True) and fund is not None:
+        for s in list(feats):
+            p = profiles.get(s)
+            if s not in watch and (p is None or p.market_cap_musd is None):
+                feats.pop(s)
+    earnings = fund.earnings(today, today + timedelta(days=8)) if fund is not None else []
+    news = md.news(sorted(feats), now - timedelta(days=d_cfg["news_lookback_days"]), now) if feats else []
+    fresh_since = prev.close if prev else session.open - timedelta(hours=17)
+
+    # 7. score ----------------------------------------------------------------
+    cards = []
+    details = {}
+    for s, f in feats.items():
+        prof = profiles.get(s)
+        c = cat_mod.assess(s, news, fresh_since)
+        etf = sector_for(prof.industry if prof else "", cfg["sector_etfs"])
+        sector_pct = result.market.sector_pcts.get(etf) if etf else None
+        mtype = momentum_type(f, c)
+        code = category(f, prof, c, sector_pct)
+        e_risk = earnings_risk(s, earnings, today, nxt.day if nxt else None)
+        e_soon = upcoming_earnings(s, earnings, nxt.day if nxt else today)
+        card = build_scorecard(f, mtype, code, c, result.market, etf, e_risk, e_soon, result.macro_events, cfg.raw)
+        cards.append((s, card, mtype))
+        details[s] = (f, prof, c, etf, sector_pct, mtype, code)
+        if e_soon and not e_risk:
+            result.earnings_watch.append(f"{s} {e_soon}")
+    assign_verdicts(cards, cfg.raw)
+    result.n_scored = len(cards)
+
+    for rank, (s, card, mtype) in enumerate(cards, start=1):
+        f, prof, c, etf, sector_pct, mtype, code = details[s]
+        result.rows.append({
+            "run_date": result.run_date, "mode": mode, "symbol": s, "rank": rank,
+            "verdict": card.verdict, "score": card.overall,
+            "s_price": card.layers["price"], "s_volume": card.layers["volume"],
+            "s_catalyst": card.layers["catalyst"], "s_market": card.layers["market"],
+            "s_risk": card.layers["risk"], "s_execution": card.layers["execution"],
+            "category": code, "momentum_type": mtype,
+            "price": round(f.price, 4), "prev_close": f.prev_close, "pct": round(f.pct, 2),
+            "rvol": _r(f.rvol), "vwap_dist_pct": _r(f.vwap_dist_pct), "close_location": _r(f.close_location),
+            "rsi_daily": _r(f.rsi_daily, 1), "atr_pct": _r(f.atr_pct), "move_atr": _r(f.move_atr),
+            "dollar_volume": round(f.projected_dollar_volume), "spread_bps": _r(f.spread_bps, 1),
+            "gap_median_pct": _r(f.gap_median_pct), "gap_p90_pct": _r(f.gap_p90_pct),
+            "market_cap_musd": prof.market_cap_musd if prof else None,
+            "industry": prof.industry if prof else "", "sector_etf": etf, "sector_pct": sector_pct,
+            "catalyst": c.category, "catalyst_fresh": c.fresh, "headline": c.headline,
+            "headline_source": c.source, "headline_url": c.url,
+            "headline_time": c.published.isoformat() if c.published else None,
+            "pros": card.pros, "cons": card.cons, "vetoes": card.vetoes,
+            "data_through": f.data_through.isoformat() if f.data_through else None,
+        })
+    picks = [r["symbol"] for r in result.rows if r["verdict"] in ("Candidate", "Watch")]
+    result.correlated = correlations({s: details[s][0] for s in picks}, picks)
+    # A lower-ranked pick that moves with a higher-ranked one is the same bet: say so.
+    rank_of = {r["symbol"]: r["rank"] for r in result.rows}
+    by_sym = {r["symbol"]: r for r in result.rows}
+    for a, b, rho in result.correlated:
+        hi_, lo_ = (a, b) if rank_of[a] < rank_of[b] else (b, a)
+        by_sym[lo_]["cons"].insert(0, f"moves with {hi_} (30d corr {rho:.2f}): same bet, not diversification")
+    return result
+
+
+def _r(x, nd: int = 2):
+    if x is None or (isinstance(x, float) and math.isnan(x)):
+        return None
+    return round(float(x), nd)
+
+
+def persist(store: Store, res: ScanResult) -> None:
+    store.save_candidates(res.run_date, res.mode, res.rows)
+    store.save_market(res.run_date, res.mode, {
+        "spy": res.market.spy_pct, "qqq": res.market.qqq_pct, "iwm": res.market.iwm_pct,
+        "vixy": res.market.vixy_pct, "tlt": res.market.tlt_pct, "sectors": res.market.sector_pcts,
+        "tone": res.market.tone, "macro": res.macro_events,
+    })

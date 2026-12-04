@@ -1,0 +1,282 @@
+"""SQLite storage. One file (data/omi.sqlite) committed back to the repo by the workflow.
+
+Set DATABASE_URL-style Postgres later if the history outgrows a single file;
+the table layout is deliberately plain so it ports directly.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+import pandas as pd
+
+from .data.models import Profile
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_date TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    status TEXT NOT NULL,
+    data_through TEXT,
+    n_scanned INTEGER,
+    n_scored INTEGER,
+    notes TEXT
+);
+CREATE TABLE IF NOT EXISTS candidates (
+    run_date TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    rank INTEGER,
+    verdict TEXT,
+    score REAL,
+    s_price REAL, s_volume REAL, s_catalyst REAL, s_market REAL, s_risk REAL, s_execution REAL,
+    category TEXT,
+    momentum_type TEXT,
+    price REAL,
+    prev_close REAL,
+    pct REAL,
+    rvol REAL,
+    vwap_dist_pct REAL,
+    close_location REAL,
+    rsi_daily REAL,
+    atr_pct REAL,
+    move_atr REAL,
+    dollar_volume REAL,
+    spread_bps REAL,
+    gap_median_pct REAL,
+    gap_p90_pct REAL,
+    market_cap_musd REAL,
+    industry TEXT,
+    sector_etf TEXT,
+    sector_pct REAL,
+    catalyst TEXT,
+    catalyst_fresh INTEGER,
+    headline TEXT,
+    headline_source TEXT,
+    headline_url TEXT,
+    headline_time TEXT,
+    pros TEXT,
+    cons TEXT,
+    vetoes TEXT,
+    data_through TEXT,
+    PRIMARY KEY (run_date, mode, symbol)
+);
+CREATE TABLE IF NOT EXISTS market (
+    run_date TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (run_date, mode)
+);
+CREATE TABLE IF NOT EXISTS outcomes (
+    run_date TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    verdict TEXT,
+    score REAL,
+    entry_close REAL,
+    next_date TEXT,
+    next_open REAL,
+    next_high REAL,
+    next_low REAL,
+    next_close REAL,
+    gap_pct REAL,
+    max_up_pct REAL,
+    max_down_pct REAL,
+    close_to_close_pct REAL,
+    result_05 TEXT,
+    ret_05 REAL,
+    result_10 TEXT,
+    ret_10 REAL,
+    PRIMARY KEY (run_date, symbol)
+);
+CREATE TABLE IF NOT EXISTS followups (
+    run_date TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    checked_at TEXT,
+    premarket_price REAL,
+    gap_pct REAL,
+    status TEXT,
+    note TEXT,
+    PRIMARY KEY (run_date, symbol)
+);
+CREATE TABLE IF NOT EXISTS profiles (
+    symbol TEXT PRIMARY KEY,
+    name TEXT,
+    market_cap_musd REAL,
+    industry TEXT,
+    exchange TEXT,
+    fetched_at TEXT NOT NULL
+);
+"""
+
+
+class Store:
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.conn() as c:
+            c.executescript(SCHEMA)
+
+    @contextmanager
+    def conn(self) -> Iterator[sqlite3.Connection]:
+        con = sqlite3.connect(self.path)
+        con.row_factory = sqlite3.Row
+        try:
+            yield con
+            con.commit()
+        finally:
+            con.close()
+
+    # ---------------------------------------------------------------- runs
+    def run_completed(self, run_date: str, mode: str) -> bool:
+        with self.conn() as c:
+            row = c.execute(
+                "SELECT 1 FROM runs WHERE run_date=? AND mode=? AND status='ok' LIMIT 1", (run_date, mode)
+            ).fetchone()
+        return row is not None
+
+    def start_run(self, run_date: str, mode: str) -> int:
+        with self.conn() as c:
+            cur = c.execute(
+                "INSERT INTO runs(run_date, mode, started_at, status) VALUES (?,?,?,?)",
+                (run_date, mode, _utcnow().isoformat(timespec="seconds"), "running"),
+            )
+            return int(cur.lastrowid)
+
+    def finish_run(self, run_id: int, status: str, **fields: Any) -> None:
+        sets = ["finished_at=?", "status=?"]
+        vals: list[Any] = [_utcnow().isoformat(timespec="seconds"), status]
+        for k, v in fields.items():
+            sets.append(f"{k}=?")
+            vals.append(v)
+        vals.append(run_id)
+        with self.conn() as c:
+            c.execute(f"UPDATE runs SET {', '.join(sets)} WHERE id=?", vals)
+
+    # ---------------------------------------------------------------- candidates
+    def save_candidates(self, run_date: str, mode: str, rows: list[dict]) -> None:
+        if not rows:
+            return
+        cols = list(rows[0].keys())
+        with self.conn() as c:
+            c.execute("DELETE FROM candidates WHERE run_date=? AND mode=?", (run_date, mode))
+            c.executemany(
+                f"INSERT INTO candidates({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                [[_jsonable(r[k]) for k in cols] for r in rows],
+            )
+
+    def candidates(self, run_date: str, mode: str = "final", verdicts: tuple[str, ...] | None = None) -> list[dict]:
+        q = "SELECT * FROM candidates WHERE run_date=? AND mode=?"
+        args: list[Any] = [run_date, mode]
+        if verdicts:
+            q += f" AND verdict IN ({', '.join('?' * len(verdicts))})"
+            args += list(verdicts)
+        with self.conn() as c:
+            return [dict(r) for r in c.execute(q + " ORDER BY rank", args).fetchall()]
+
+    def last_final_date(self, before: str | None = None) -> str | None:
+        q = "SELECT MAX(run_date) FROM runs WHERE mode='final' AND status='ok'"
+        args: list[Any] = []
+        if before:
+            q += " AND run_date < ?"
+            args.append(before)
+        with self.conn() as c:
+            row = c.execute(q, args).fetchone()
+        return row[0] if row and row[0] else None
+
+    def save_market(self, run_date: str, mode: str, payload: dict) -> None:
+        with self.conn() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO market(run_date, mode, payload) VALUES (?,?,?)",
+                (run_date, mode, json.dumps(payload)),
+            )
+
+    # ---------------------------------------------------------------- outcomes
+    def pending_outcome_dates(self) -> list[str]:
+        q = """
+        SELECT DISTINCT c.run_date FROM candidates c
+        WHERE c.mode='final' AND c.verdict IN ('Candidate','Watch','Avoid')
+          AND NOT EXISTS (SELECT 1 FROM outcomes o WHERE o.run_date=c.run_date AND o.symbol=c.symbol)
+        ORDER BY c.run_date
+        """
+        with self.conn() as c:
+            return [r[0] for r in c.execute(q).fetchall()]
+
+    def save_outcome(self, row: dict) -> None:
+        cols = list(row.keys())
+        with self.conn() as c:
+            c.execute(
+                f"INSERT OR REPLACE INTO outcomes({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                [row[k] for k in cols],
+            )
+
+    def outcomes(self, since: str | None = None) -> pd.DataFrame:
+        q = "SELECT * FROM outcomes"
+        args: list[Any] = []
+        if since:
+            q += " WHERE run_date >= ?"
+            args.append(since)
+        with self.conn() as c:
+            return pd.read_sql_query(q + " ORDER BY run_date, symbol", c, params=args)
+
+    def outcomes_for(self, run_date: str) -> list[dict]:
+        with self.conn() as c:
+            return [dict(r) for r in c.execute(
+                "SELECT * FROM outcomes WHERE run_date=? ORDER BY score DESC", (run_date,)
+            ).fetchall()]
+
+    def save_followup(self, row: dict) -> None:
+        cols = list(row.keys())
+        with self.conn() as c:
+            c.execute(
+                f"INSERT OR REPLACE INTO followups({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                [row[k] for k in cols],
+            )
+
+    # ---------------------------------------------------------------- profiles
+    def get_profile(self, symbol: str, max_age_days: int = 30) -> Profile | None:
+        with self.conn() as c:
+            row = c.execute("SELECT * FROM profiles WHERE symbol=?", (symbol,)).fetchone()
+        if not row:
+            return None
+        if datetime.fromisoformat(row["fetched_at"]) < _utcnow() - timedelta(days=max_age_days):
+            return None
+        return Profile(
+            symbol=symbol,
+            name=row["name"] or "",
+            market_cap_musd=row["market_cap_musd"],
+            industry=row["industry"] or "",
+            exchange=row["exchange"] or "",
+        )
+
+    def put_profile(self, p: Profile) -> None:
+        with self.conn() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO profiles(symbol, name, market_cap_musd, industry, exchange, fetched_at) VALUES (?,?,?,?,?,?)",
+                (p.symbol, p.name, p.market_cap_musd, p.industry, p.exchange, _utcnow().isoformat(timespec="seconds")),
+            )
+
+    # ---------------------------------------------------------------- export helpers
+    def table(self, name: str) -> pd.DataFrame:
+        with self.conn() as c:
+            return pd.read_sql_query(f"SELECT * FROM {name}", c)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _jsonable(v: Any) -> Any:
+    if isinstance(v, (list, dict)):
+        return json.dumps(v)
+    if isinstance(v, datetime):
+        return v.isoformat()
+    if isinstance(v, bool):
+        return int(v)
+    return v

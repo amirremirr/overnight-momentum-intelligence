@@ -1,0 +1,69 @@
+======================================================================
+DEMO: synthetic data, invented tickers
+======================================================================
+Closing scan: US market, Fri 04 Dec 2026
+Run 15:40 ET / 23:40 Ankara, data through 15:20 ET. 14 scanned, 12 analysed, 11 in range.
+
+Market: Supportive
+SPY +0.60% | QQQ +0.95% | IWM +0.36% | VIXY -2.4% | TLT +0.20%
+Leading: SMH +2.5%, XLK +1.0%, XBI +0.8% | Lagging: XLU -0.2%, XLE -0.8%
+
+TOP OPPORTUNITIES
+1. NVDQ  92/100  +4.2%  D news-driven | Type 1 gradual accumulation
+RVOL 2.2x | VWAP +2.1% | range pos 1.00 | RSI(d) 63 | ATR 4.2% | $18,867M vol
+Why: steady intraday rise; +2.1% above VWAP; holding near the day's high; RVOL 2.2x
+News: NVDQ awarded multi-year AI datacenter supply contract with hyperscaler (Benzinga, Dec 04 08:05 ET)
+Levels from 146.95: +0.5% 147.69 / +1.0% 148.42 | -1.5% 144.75 | typical overnight gap 0.4% (p90 1.0%)
+P5 V4 C4 M5 R5 E5
+
+2. BNKQ  89/100  +2.5%  D news-driven | Type 2 news-driven repricing
+RVOL 1.7x | VWAP +0.3% | range pos 0.83 | RSI(d) 44 | ATR 2.5% | $1,652M vol
+Why: +0.3% above VWAP; holding near the day's high; RVOL 1.7x; fresh catalyst: analyst upgrade
+News: BNKQ shares rise after analyst upgrade to Outperform (Benzinga, Dec 04 08:45 ET)
+Levels from 59.47: +0.5% 59.77 / +1.0% 60.07 | -1.5% 58.58 | typical overnight gap 0.3% (p90 0.5%)
+P5 V4 C4 M4 R5 E5
+
+3. AVGQ  86/100  +3.0%  D news-driven | Type 2 news-driven repricing
+RVOL 1.7x | VWAP +0.3% | range pos 0.77 | RSI(d) 76 | ATR 3.6% | $6,594M vol
+Why: +0.3% above VWAP; breaking above its 20-day high; RVOL 1.7x; fresh catalyst: analyst upgrade
+News: Analyst upgrades AVGQ to Buy, raises price target to $260 (Benzinga, Dec 04 08:25 ET)
+Risks: moves with NVDQ (30d corr 0.76): same bet, not diversification
+Levels from 234.84: +0.5% 236.01 / +1.0% 237.19 | -1.5% 231.31 | typical overnight gap 0.5% (p90 1.0%)
+P4 V4 C4 M5 R4 E5
+
+WATCH ONLY
+1. AMDQ  84/100  +3.5%  C sector-driven | Type 1 gradual accumulation
+RVOL 1.8x | VWAP +1.7% | range pos 1.00 | RSI(d) 72 | ATR 4.1% | $7,695M vol
+Why not: moves with AVGQ (30d corr 0.81): same bet, not diversification; moves with NVDQ (30d corr 0.82): same bet, not diversification
+2. ENRQ  68/100  +2.9%  A large-cap liquid | Type 1 gradual accumulation
+RVOL 1.4x | VWAP +1.5% | range pos 1.00 | RSI(d) 47 | ATR 3.1% | $1,089M vol
+Why not: no identifiable catalyst; moving against its sector (XLE -0.8%)
+3. XYZQ  68/100  +4.2%  C sector-driven | Type 3 late-day explosion
+RVOL 3.1x | VWAP +3.0% | range pos 1.00 | RSI(d) 52 | ATR 8.2% | $186M vol
+Why not: most of the gain came in the last hour; no identifiable catalyst
+
+AVOID (notable movers that failed a filter)
+TGTQ +6.8%: acquisition target (price pinned to deal)
+ERNQ +3.5%: earnings before tomorrow's open
+FADQ +4.4%: exhaustion spike
+BIOQ +7.3%: dilution headline
+
+Correlation: NVDQ/AVGQ (0.76), NVDQ/AMDQ (0.82), AVGQ/AMDQ (0.81). These move together; buying both is one bet, not two.
+Next session Mon 07 Dec
+No high-impact macro event on file (check config/events.yaml for CPI/jobs dates).
+
+Decision aid only, not trade advice. Scores are unvalidated until outcome tracking builds a record.
+
+======================================================================
+Morning check: picks from 2026-12-04
+SPY premarket +0.39% | QQQ premarket +0.02% (vs prior close, IEX trades)
+
+[C] NVDQ close 147.10 -> 147.96 (+0.59%): Above +0.5% level
+[C] BNKQ close 59.52 -> 59.61 (+0.15%): Small positive gap
+[C] AVGQ close 235.12 -> 235.16 (+0.02%): Small positive gap
+[W] AMDQ close 168.09 -> 167.09 (-0.59%): Weak premarket
+[W] ENRQ close 98.69 -> 98.93 (+0.25%): Small positive gap
+[W] XYZQ close 19.64 -> 19.87 (+1.16%): Above +1.0% level
+
+Yesterday's signal is not today's signal. Recheck opening liquidity before acting.
+

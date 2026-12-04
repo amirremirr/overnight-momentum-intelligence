@@ -1,0 +1,118 @@
+name: OMI daily
+
+# GitHub cron is UTC and has no daylight-saving support. Every job is listed for
+# both EST (UTC-5) and EDT (UTC-4), plus a backup trigger 15 minutes later in case
+# GitHub drops or delays a run. The program checks the US/Eastern time window
+# itself and skips the off-season trigger and any duplicate.
+#
+#   job        US/Eastern   Ankara (winter / summer)
+#   followup   09:10        17:10 / 16:10
+#   early      14:45        22:45 / 21:45
+#   final      15:40        23:40 / 22:40
+#   outcomes   16:50        00:50 / 23:50
+on:
+  schedule:
+    - cron: "10 13 * * 1-5"   # followup EDT
+    - cron: "10 14 * * 1-5"   # followup EST
+    - cron: "25 13 * * 1-5"   # followup EDT backup
+    - cron: "25 14 * * 1-5"   # followup EST backup
+    - cron: "45 18 * * 1-5"   # early EDT
+    - cron: "45 19 * * 1-5"   # early EST
+    - cron: "40 19 * * 1-5"   # final EDT
+    - cron: "40 20 * * 1-5"   # final EST
+    - cron: "55 19 * * 1-5"   # final EDT backup
+    - cron: "55 20 * * 1-5"   # final EST backup
+    - cron: "50 20 * * 1-5"   # outcomes EDT
+    - cron: "50 21 * * 1-5"   # outcomes EST
+  workflow_dispatch:
+    inputs:
+      task:
+        description: "What to run"
+        type: choice
+        options: [final, early, followup, outcomes, weekly, export, test-telegram]
+        default: final
+      force:
+        description: "Ignore the time window and the once-per-day check"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: omi-data
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+      ALPACA_API_SECRET: ${{ secrets.ALPACA_API_SECRET }}
+      FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      SMTP_HOST: ${{ secrets.SMTP_HOST }}
+      SMTP_PORT: ${{ secrets.SMTP_PORT }}
+      SMTP_USER: ${{ secrets.SMTP_USER }}
+      SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+      EMAIL_TO: ${{ secrets.EMAIL_TO }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Pick task
+        id: pick
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TASK="${{ inputs.task }}"
+            FLAGS="${{ inputs.force && '--force' || '--scheduled' }}"
+          else
+            case "${{ github.event.schedule }}" in
+              "10 13 * * 1-5"|"10 14 * * 1-5"|"25 13 * * 1-5"|"25 14 * * 1-5") TASK=followup ;;
+              "45 18 * * 1-5"|"45 19 * * 1-5") TASK=early ;;
+              "40 19 * * 1-5"|"40 20 * * 1-5"|"55 19 * * 1-5"|"55 20 * * 1-5") TASK=final ;;
+              "50 20 * * 1-5"|"50 21 * * 1-5") TASK=outcomes ;;
+              *) echo "unknown schedule ${{ github.event.schedule }}"; exit 1 ;;
+            esac
+            FLAGS="--scheduled"
+          fi
+          case "$TASK" in
+            final)    CMD="scan --mode final $FLAGS" ;;
+            early)    CMD="scan --mode early $FLAGS" ;;
+            followup) CMD="followup $FLAGS" ;;
+            outcomes) CMD="outcomes $FLAGS" ;;
+            *)        CMD="$TASK" ;;
+          esac
+          echo "task=$TASK" >> "$GITHUB_OUTPUT"
+          echo "cmd=$CMD" >> "$GITHUB_OUTPUT"
+          echo "Running: python -m omi $CMD"
+
+      - name: Restore database
+        run: bash scripts/data_branch.sh pull
+
+      - name: Run
+        run: python -m omi ${{ steps.pick.outputs.cmd }}
+
+      - name: Save database
+        if: always() && steps.pick.outputs.task != 'test-telegram'
+        run: bash scripts/data_branch.sh push
+
+      - name: Keep the Excel export as a run artifact
+        if: always() && hashFiles('exports/omi_history.xlsx') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: omi-${{ steps.pick.outputs.task }}-${{ github.run_id }}
+          path: |
+            exports/omi_history.xlsx
+            data/omi.sqlite
+          retention-days: 30

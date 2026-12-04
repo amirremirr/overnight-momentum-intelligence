@@ -1,0 +1,106 @@
+# Overnight Momentum Intelligence: main configuration.
+# Secrets (API keys, Telegram token) never go here. They come from environment
+# variables / GitHub Actions secrets. See README.md.
+
+data:
+  # "free": Alpaca Basic plan. Full-market (SIP) data is used with a 15-minute delay,
+  #         latest prices are overlaid from the real-time IEX feed.
+  # "paid": Alpaca Algo Trader Plus ($99/mo). Real-time SIP everywhere, no delay.
+  alpaca_plan: free
+  sip_delay_minutes: 16          # used only on the free plan
+  intraday_timeframe: 5Min
+  rvol_lookback_sessions: 10     # sessions used for relative-volume-at-time
+  daily_lookback_days: 90        # calendar days of daily bars for ATR, RSI, gaps
+  news_lookback_days: 3
+
+universe:
+  scan_full_market: true         # snapshot every active US stock via Alpaca /v2/assets
+  include_movers: true           # also union Alpaca top gainers / most actives
+  exchanges: [NYSE, NASDAQ, ARCA, AMEX, BATS]
+  exclude_etfs: true             # drops symbols without a Finnhub company profile
+  watchlist: []                  # always evaluate these symbols, e.g. [NVDA, AMD]
+
+filters:
+  min_pct: 2.0                   # daily gain window (vs previous close)
+  max_pct: 8.0
+  min_price: 5.0
+  min_avg_dollar_volume: 20000000    # 20-day average, USD
+  min_today_dollar_volume: 10000000  # today so far, USD
+  max_spread_bps: 60             # wider than this = execution veto
+  max_candidates_deep_dive: 80   # cap on symbols that get intraday analysis
+
+scoring:
+  weights:                       # must sum to 1.0 (from the original scorecard)
+    price: 0.25
+    volume: 0.20
+    catalyst: 0.20
+    market: 0.15
+    risk: 0.10
+    execution: 0.10
+  candidate_min: 65              # overall score needed for "Candidate"
+  watch_min: 50                  # overall score needed for "Watch"
+  max_candidates: 3              # at most this many "Candidate" verdicts per day
+  max_watch: 5
+
+trade_plan:
+  targets_pct: [0.5, 1.0]        # the 0.5-1% objective
+  stop_pct: 1.5                  # reference stop used for outcome tracking
+
+schedule:
+  # Times are US/Eastern. GitHub cron runs in UTC, so each job is scheduled twice
+  # (EST and EDT) and the program itself checks these windows and skips duplicates.
+  followup:  {start: "09:00", end: "09:59"}
+  early:     {start: "14:35", end: "15:20"}
+  final:     {start: "15:30", end: "16:29"}
+  outcomes:  {start: "16:40", end: "17:39"}
+  weekly_day: Friday             # weekly scorecard is sent after Friday's outcomes job
+
+alerts:
+  early_scan_enabled: true       # 14:45 ET pass that only messages if something scores high
+  early_alert_min_score: 78
+
+notify:
+  telegram: true
+  email: false                   # needs SMTP_* secrets
+  attach_excel: true             # attach the Excel export to the final report
+
+sector_etfs:
+  semiconductors: SMH
+  technology: XLK
+  software: IGV
+  communication: XLC
+  media: XLC
+  biotechnology: XBI
+  pharmaceuticals: XLV
+  health: XLV
+  life sciences: XLV
+  banking: KRE
+  financial: XLF
+  insurance: XLF
+  energy: XLE
+  oil: XLE
+  utilities: XLU
+  real estate: XLRE
+  retail: XRT
+  consumer: XLY
+  automobiles: XLY
+  hotels: XLY
+  food: XLP
+  beverages: XLP
+  tobacco: XLP
+  aerospace: ITA
+  airlines: JETS
+  industrial: XLI
+  machinery: XLI
+  transportation: IYT
+  logistics: IYT
+  construction: XHB
+  building: XHB
+  metals: XME
+  mining: XME
+  chemicals: XLB
+  packaging: XLB
+  telecommunication: XLC
+  electrical: XLI
+
+market_symbols: [SPY, QQQ, IWM, DIA, VIXY, TLT]

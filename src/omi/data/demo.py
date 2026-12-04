@@ -221,7 +221,7 @@ class DemoMarket:
         return Snapshot(
             symbol=sym, price=price, price_time=pt, prev_close=self._prev_close(sym),
             day_open=float(today.iloc[0]["o"]), day_high=float(today["h"].max()), day_low=float(today["l"].min()),
-            day_volume=vol, bid=price - half, ask=price + half,
+            day_volume=vol, bid=price - half, ask=price + half, quote_time=ts,
         )
 
     def snapshots(self, symbols: list[str]) -> dict[str, Snapshot]:

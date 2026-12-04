@@ -79,7 +79,9 @@ def test_followup_and_outcomes(world):
     assert done == ["2026-12-04"]
     out = store.outcomes()
     assert len(out) >= 3
-    assert set(out["result_05"]) <= {"target_at_open", "stop_at_open", "stop", "target", "close"}
+    assert set(out["result_05"]) <= {"target_gap", "stop_gap", "stop", "target", "close"}
+    assert out["net_05"].notna().all() and (out["net_05"] < out["ret_05"]).all()
+    assert out["rth_result_05"].notna().all()
     stats = weekly_stats(store)
     assert "Candidate" in stats.index
     assert "Weekly scorecard" in report.weekly_report(stats, "2026-11-30", cfg.raw)
@@ -112,3 +114,43 @@ def test_weekend_run_replays_last_session(tmp_path):
     assert any("replay" in n for n in res.notes)
     assert {r["symbol"] for r in res.rows if r["verdict"] == "Candidate"}
     assert run_scan(cfg, md, md, store, saturday, "early") is None
+
+
+
+class _NoEarnings(DemoMarket):
+    def earnings(self, start, end):
+        return None   # calendar request failed
+
+
+def test_unknown_earnings_blocks_candidates(tmp_path):
+    cfg = load_config()
+    md = _NoEarnings(DAY.date(), DAY)
+    res = run_scan(cfg, md, md, Store(tmp_path / "e.sqlite"), DAY, "final")
+    assert not [r for r in res.rows if r["verdict"] == "Candidate"]
+    nvdq = {r["symbol"]: r for r in res.rows}["NVDQ"]
+    assert nvdq["confidence"] == "Low" and "earnings_calendar" in nvdq["missing"]
+    assert any("Earnings calendar unavailable" in n for n in res.notes)
+
+
+def test_late_entrant_caught_by_live_prefilter(tmp_path):
+    """Delayed snapshot shows NVDQ flat; the live IEX price shows it up 4%."""
+    cfg = load_config()
+    md = DemoMarket(DAY.date(), DAY)
+    real = md.snapshots
+
+    def stale(symbols):
+        out = real(symbols)
+        s = out["NVDQ"]
+        s.price = s.prev_close   # 15-minute-old view: not moving yet
+        return out
+
+    md.snapshots = stale
+    res = run_scan(cfg, md, md, Store(tmp_path / "l.sqlite"), DAY, "final")
+    assert "NVDQ" in {r["symbol"] for r in res.rows}
+
+
+def test_rows_record_spread_source_and_confidence(world):
+    _, _, _, res = world
+    for r in res.rows:
+        assert r["spread_source"] in {"live_iex", "live_sip", "delayed_sip", "missing"}
+        assert r["confidence"] in {"High", "Medium", "Low"}

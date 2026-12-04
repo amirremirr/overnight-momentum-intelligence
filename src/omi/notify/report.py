@@ -71,7 +71,13 @@ def stock_block(r: dict, idx: int, targets: list[float], stop: float, detail: bo
         stats.append(f"ATR {r['atr_pct']:.1f}%")
     if r.get("dollar_volume"):
         stats.append(f"${r['dollar_volume'] / 1e6:,.0f}M vol")
+    if r.get("spread_bps") is not None:
+        src = {"live_iex": "IEX now", "live_sip": "now", "delayed_sip": "15m old"}.get(r.get("spread_source") or "", "")
+        stats.append(f"spread {r['spread_bps']:.0f}bp" + (f" ({src})" if src else ""))
     lines.append(" | ".join(stats))
+    missing = _list(r.get("missing"))
+    if r.get("confidence") and (r["confidence"] != "High" or missing):
+        lines.append(f"Data confidence: {e(r['confidence'])} (missing: {e(', '.join(missing))})")
     if not detail:
         cons = _list(r.get("vetoes")) or _list(r.get("cons"))
         if cons:
@@ -177,10 +183,11 @@ def followup_report(fr: FollowupResult, cfg: dict) -> str:
         out.append("")
         out.append(f"<b>Result of the {fr.previous_run_date} picks (next session)</b>")
         for o in fr.previous_outcomes:
+            ph = f" ({o['phase_05'].replace('_', '-')})" if o.get("phase_05") and o.get("phase_05") != "regular" else ""
             out.append(
                 f"{e(o['symbol'])} ({o['verdict'][0]}): gap {pct(o['gap_pct'], 2)}, high {pct(o['max_up_pct'], 2)}, "
                 f"low {pct(o['max_down_pct'], 2)}, close {pct(o['close_to_close_pct'], 2)} | "
-                f"+0.5%: {e(o['result_05'])} | +1%: {e(o['result_10'])}"
+                f"+0.5%: {e(o['result_05'])}{e(ph)} net {pct(o.get('net_05'), 2)} | +1%: {e(o['result_10'])}"
             )
     out.append("")
     out.append("<i>Yesterday's signal is not today's signal. Recheck opening liquidity before acting.</i>")
@@ -193,14 +200,21 @@ def weekly_report(stats: pd.DataFrame, since: str, cfg: dict) -> str:
     if stats.empty:
         out.append("No completed outcomes yet.")
         return "\n".join(out)
-    out.append(f"Entry = scan-day close, exit = target, -{stop}% stop, or next close.")
+    out.append(
+        f"Entry = scan-day close. Exit = target, -{stop}% stop, or next close. Window includes "
+        "after-hours and premarket. Net = after spread, slippage and commission."
+    )
     out.append("<pre>")
-    out.append(f"{'':10}{'n':>4}{'hit.5':>7}{'avg.5':>7}{'hit1':>6}{'avg1':>7}{'gap':>7}{'worst':>7}")
+    out.append(f"{'':10}{'n':>4}{'hit.5':>7}{'net.5':>7}{'rth.5':>7}{'ext%':>6}{'hit1':>6}{'net1':>7}{'worst':>7}")
     for v, row in stats.iterrows():
         out.append(
-            f"{v:10}{int(row['n']):>4}{row['hit_05']:>7.0%}{row['avg_ret_05']:>+7.2f}{row['hit_10']:>6.0%}"
-            f"{row['avg_ret_10']:>+7.2f}{row['avg_gap']:>+7.2f}{row['worst_low']:>+7.1f}"
+            f"{v:10}{int(row['n']):>4}{row['hit_05']:>7.0%}{row['net_05']:>+7.2f}{row['rth_hit_05']:>7.0%}"
+            f"{row['ext_exit_05']:>6.0%}{row['hit_10']:>6.0%}{row['net_10']:>+7.2f}{row['worst_low']:>+7.1f}"
         )
     out.append("</pre>")
-    out.append("<i>If Candidates do not beat Watch and Avoid over a few months, the scoring weights need changing.</i>")
+    out.append(
+        "<i>hit = target reached (full window), rth = regular session only, ext% = share of +0.5% exits "
+        "that happened outside regular hours. If Candidates do not beat Watch and Avoid on net return "
+        "over a few months, the scoring needs changing.</i>"
+    )
     return "\n".join(out)

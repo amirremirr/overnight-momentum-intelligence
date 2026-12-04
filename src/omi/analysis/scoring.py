@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import date
 
 from ..data.models import EarningsEvent, Profile
-from .catalysts import CatalystAssessment
+from .catalysts import CAUTION, NEGATIVE, CatalystAssessment
 from .technical import Features
 
 LAYERS = ("price", "volume", "catalyst", "market", "risk", "execution")
@@ -49,6 +49,8 @@ class Scorecard:
     cons: list[str]
     vetoes: list[str]
     verdict: str = "Pass"
+    confidence: str = "High"           # High | Medium | Low (data coverage, not conviction)
+    missing: list[str] = field(default_factory=list)
 
 
 def score_price(f: Features, mtype: str) -> tuple[float, list, list]:
@@ -99,7 +101,8 @@ def score_volume(f: Features) -> tuple[float, list, list]:
     pros, cons = [], []
     r = f.rvol
     if r is None:
-        pts = 3.0
+        pts = 2.0
+        cons.append("relative volume unavailable")
     elif r < 1.0:
         pts = 1.5
         cons.append(f"below-normal volume (RVOL {r:.1f}x)")
@@ -144,13 +147,23 @@ def score_catalyst(c: CatalystAssessment) -> tuple[float, list, list]:
             return 2.5, pros, cons
         cons.append("no identifiable catalyst")
         return 2.0, pros, cons
-    if c.polarity < 0:
-        cons.append(f"fresh negative news ({c.category.replace('_', ' ')})")
-        return 1.5, pros, cons
-    pts = c.strength
     label = c.category.replace("_", " ")
+    if c.polarity < 0:
+        cons.append(f"fresh negative news ({label})")
+        return 1.5, pros, cons
+    if c.category in ("earnings_mixed", "mixed"):
+        cons.append("fresh news is mixed (positive and negative in the same release)")
+        return 2.5, pros, cons
+    if c.category == "earnings_unclear":
+        cons.append("earnings released, direction not clear from the headline: read it")
+        return 2.5, pros, cons
+    pts = c.strength
     if c.polarity > 0:
         pros.append(f"fresh catalyst: {label}")
+    conflicting = [x for x in c.flags if x in NEGATIVE or x in ("earnings_mixed", "mixed")]
+    if conflicting and c.polarity > 0:
+        pts = min(pts, 2.5)
+        cons.append(f"conflicting fresh news ({', '.join(x.replace('_', ' ') for x in conflicting)})")
     if "speculative" in c.flags:
         pts -= 1
         cons.append("social-media / squeeze chatter")
@@ -211,8 +224,12 @@ def score_risk(
     earn_risk: str | None,
     earn_soon: str | None,
     macro: list[str],
+    earnings_known: bool = True,
 ) -> tuple[float, list, list, list]:
     pts, pros, cons, vetoes = 5.0, [], [], []
+    if not earnings_known:
+        pts -= 1.5
+        cons.append("earnings calendar unavailable: overnight earnings risk unknown")
     if earn_risk:
         pts = 1.0
         cons.append(earn_risk)
@@ -223,8 +240,10 @@ def score_risk(
     if "dilution" in c.flags:
         pts -= 3.0
         vetoes.append("dilution headline")
-    if any(x in c.flags for x in ("regulatory_negative", "guidance_cut", "analyst_downgrade")):
+    if any(x in c.flags for x in ("regulatory_negative", "guidance_cut", "earnings_miss", "analyst_downgrade")):
         pts -= 1.0
+    elif any(x in c.flags for x in ("earnings_mixed", "mixed")):
+        pts -= 0.5
     for ev in macro:
         pts -= 1.0
         cons.append(f"macro event: {ev}")
@@ -247,7 +266,8 @@ def score_execution(f: Features, target_pct: float, max_spread_bps: float) -> tu
     pros, cons, vetoes = [], [], []
     s = f.spread_bps
     if s is None:
-        sp = 3.0
+        sp = 2.0
+        cons.append("no spread data")
     elif s <= 10:
         sp = 5.0
     elif s <= 20:
@@ -259,12 +279,20 @@ def score_execution(f: Features, target_pct: float, max_spread_bps: float) -> tu
     else:
         sp = 1.0
     if s is not None and s > max_spread_bps:
-        vetoes.append(f"spread {s:.0f} bps")
+        delayed = f.spread_delayed_bps
+        if f.spread_source == "live_iex" and delayed is not None and delayed <= max_spread_bps:
+            # IEX's own book overstates the real spread; the NBBO 15 min ago was fine.
+            cons.append(f"spread uncertain: IEX quote {s:.0f} bps, NBBO ~15 min ago {delayed:.0f} bps")
+        else:
+            vetoes.append(f"spread {s:.0f} bps")
+    if f.spread_source == "delayed_sip" and s is not None:
+        cons.append("spread from a ~15-minute-old quote")
     if s is not None and s > 40:
         cons.append(f"wide spread ({s:.0f} bps) eats most of a {target_pct}% target")
     p90 = f.gap_p90_pct
     if p90 is None:
-        gp = 3.0
+        gp = 2.0
+        cons.append("no overnight-gap history")
     elif p90 <= 2:
         gp = 5.0
     elif p90 <= 3:
@@ -300,7 +328,9 @@ def build_scorecard(
     earn_soon: str | None,
     macro: list[str],
     cfg: dict,
+    missing: list[str] | None = None,
 ) -> Scorecard:
+    missing = list(missing or [])
     weights = cfg["scoring"]["weights"]
     filters = cfg["filters"]
     targets = cfg["trade_plan"]["targets_pct"]
@@ -315,7 +345,7 @@ def build_scorecard(
     pros += p; cons += n
     layers["market"], p, n = score_market(f, m, sector_etf)
     pros += p; cons += n
-    layers["risk"], p, n, v = score_risk(f, c, cat_code, earn_risk, earn_soon, macro)
+    layers["risk"], p, n, v = score_risk(f, c, cat_code, earn_risk, earn_soon, macro, "earnings_calendar" not in missing)
     pros += p; cons += n; vetoes += v
     layers["execution"], p, n, v = score_execution(f, target_mid, filters["max_spread_bps"])
     pros += p; cons += n; vetoes += v
@@ -328,7 +358,23 @@ def build_scorecard(
         vetoes.append("exhaustion spike")
     if c.fresh and c.category == "acquisition_target":
         vetoes.append("acquisition target (price pinned to deal)")
-    return Scorecard(layers=layers, overall=overall(layers, weights), pros=pros, cons=cons, vetoes=vetoes)
+    card = Scorecard(layers=layers, overall=overall(layers, weights), pros=pros, cons=cons, vetoes=vetoes, missing=missing)
+    card.confidence = confidence_label(missing, cfg.get("confidence", {}))
+    return card
+
+
+def confidence_label(missing: list[str], conf_cfg: dict) -> str:
+    """Data coverage: Low if any critical input or 2+ important inputs are missing."""
+    critical = set(conf_cfg.get("critical", ["earnings_calendar", "spread", "rvol"]))
+    important = set(conf_cfg.get("important", ["gap_history", "profile", "news", "live_price"]))
+    if any(m in critical for m in missing):
+        return "Low"
+    n_imp = sum(m in important for m in missing)
+    if n_imp >= 2:
+        return "Low"
+    if n_imp == 1:
+        return "Medium"
+    return "High"
 
 
 def assign_verdicts(cards: list[tuple[str, Scorecard, str]], cfg: dict) -> None:
@@ -339,6 +385,10 @@ def assign_verdicts(cards: list[tuple[str, Scorecard, str]], cfg: dict) -> None:
     for _, card, mtype in cards:
         if card.vetoes:
             card.verdict = "Avoid"
+        elif card.overall >= sc["candidate_min"] and card.confidence == "Low" and n_watch < sc["max_watch"]:
+            card.verdict = "Watch"
+            card.cons.insert(0, "scored as a candidate but key data is missing (" + ", ".join(card.missing) + ")")
+            n_watch += 1
         elif card.overall >= sc["candidate_min"] and mtype != "exhaustion" and n_cand < sc["max_candidates"]:
             card.verdict = "Candidate"
             n_cand += 1

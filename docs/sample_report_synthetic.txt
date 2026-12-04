@@ -10,21 +10,21 @@ Leading: SMH +2.5%, XLK +1.0%, XBI +0.8% | Lagging: XLU -0.2%, XLE -0.8%
 
 TOP OPPORTUNITIES
 1. NVDQ  92/100  +4.2%  D news-driven | Type 1 gradual accumulation
-RVOL 2.2x | VWAP +2.1% | range pos 1.00 | RSI(d) 63 | ATR 4.2% | $18,867M vol
+RVOL 2.2x | VWAP +2.1% | range pos 1.00 | RSI(d) 63 | ATR 4.2% | $18,867M vol | spread 2bp (IEX now)
 Why: steady intraday rise; +2.1% above VWAP; holding near the day's high; RVOL 2.2x
 News: NVDQ awarded multi-year AI datacenter supply contract with hyperscaler (Benzinga, Dec 04 08:05 ET)
 Levels from 146.95: +0.5% 147.69 / +1.0% 148.42 | -1.5% 144.75 | typical overnight gap 0.4% (p90 1.0%)
 P5 V4 C4 M5 R5 E5
 
 2. BNKQ  89/100  +2.5%  D news-driven | Type 2 news-driven repricing
-RVOL 1.7x | VWAP +0.3% | range pos 0.83 | RSI(d) 44 | ATR 2.5% | $1,652M vol
+RVOL 1.7x | VWAP +0.3% | range pos 0.83 | RSI(d) 44 | ATR 2.5% | $1,652M vol | spread 4bp (IEX now)
 Why: +0.3% above VWAP; holding near the day's high; RVOL 1.7x; fresh catalyst: analyst upgrade
 News: BNKQ shares rise after analyst upgrade to Outperform (Benzinga, Dec 04 08:45 ET)
 Levels from 59.47: +0.5% 59.77 / +1.0% 60.07 | -1.5% 58.58 | typical overnight gap 0.3% (p90 0.5%)
 P5 V4 C4 M4 R5 E5
 
 3. AVGQ  86/100  +3.0%  D news-driven | Type 2 news-driven repricing
-RVOL 1.7x | VWAP +0.3% | range pos 0.77 | RSI(d) 76 | ATR 3.6% | $6,594M vol
+RVOL 1.7x | VWAP +0.3% | range pos 0.77 | RSI(d) 76 | ATR 3.6% | $6,594M vol | spread 3bp (IEX now)
 Why: +0.3% above VWAP; breaking above its 20-day high; RVOL 1.7x; fresh catalyst: analyst upgrade
 News: Analyst upgrades AVGQ to Buy, raises price target to $260 (Benzinga, Dec 04 08:25 ET)
 Risks: moves with NVDQ (30d corr 0.76): same bet, not diversification
@@ -33,13 +33,13 @@ P4 V4 C4 M5 R4 E5
 
 WATCH ONLY
 1. AMDQ  84/100  +3.5%  C sector-driven | Type 1 gradual accumulation
-RVOL 1.8x | VWAP +1.7% | range pos 1.00 | RSI(d) 72 | ATR 4.1% | $7,695M vol
+RVOL 1.8x | VWAP +1.7% | range pos 1.00 | RSI(d) 72 | ATR 4.1% | $7,695M vol | spread 3bp (IEX now)
 Why not: moves with AVGQ (30d corr 0.81): same bet, not diversification; moves with NVDQ (30d corr 0.82): same bet, not diversification
 2. ENRQ  68/100  +2.9%  A large-cap liquid | Type 1 gradual accumulation
-RVOL 1.4x | VWAP +1.5% | range pos 1.00 | RSI(d) 47 | ATR 3.1% | $1,089M vol
+RVOL 1.4x | VWAP +1.5% | range pos 1.00 | RSI(d) 47 | ATR 3.1% | $1,089M vol | spread 4bp (IEX now)
 Why not: no identifiable catalyst; moving against its sector (XLE -0.8%)
 3. XYZQ  68/100  +4.2%  C sector-driven | Type 3 late-day explosion
-RVOL 3.1x | VWAP +3.0% | range pos 1.00 | RSI(d) 52 | ATR 8.2% | $186M vol
+RVOL 3.1x | VWAP +3.0% | range pos 1.00 | RSI(d) 52 | ATR 8.2% | $186M vol | spread 18bp (IEX now)
 Why not: most of the gain came in the last hour; no identifiable catalyst
 
 AVOID (notable movers that failed a filter)

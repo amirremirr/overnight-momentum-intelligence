@@ -17,6 +17,7 @@ class Snapshot:
     day_volume: float | None = None
     bid: float | None = None
     ask: float | None = None
+    quote_time: datetime | None = None
 
     @property
     def pct(self) -> float | None:

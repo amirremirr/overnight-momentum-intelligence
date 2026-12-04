@@ -34,12 +34,13 @@ class FinnhubClient:
             exchange=res.get("exchange", "") or "",
         )
 
-    def earnings(self, start: date, end: date) -> list[EarningsEvent]:
+    def earnings(self, start: date, end: date) -> list[EarningsEvent] | None:
+        """Earnings events, or None if the calendar could not be fetched (unknown, not empty)."""
         try:
             res = self.http.get("/calendar/earnings", {"from": start.isoformat(), "to": end.isoformat()})
-        except HttpError as exc:
+        except Exception as exc:  # noqa: BLE001
             log.warning("earnings calendar failed: %s", exc)
-            return []
+            return None
         out = []
         for r in res.get("earningsCalendar", []) or []:
             if r.get("symbol") and r.get("date"):

@@ -115,6 +115,8 @@ class Features:
     gap_median_pct: float | None = None
     gap_p90_pct: float | None = None
     spread_bps: float | None = None
+    spread_source: str = "missing"              # live_sip | live_iex | delayed_sip | missing
+    spread_delayed_bps: float | None = None     # NBBO spread ~15 min ago (free plan)
     above_20d_high: bool = False
     daily_returns: pd.Series | None = field(default=None, repr=False)
 

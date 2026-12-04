@@ -62,19 +62,80 @@ def test_overall_bounds():
     assert overall({k: 3 for k in w}, w) == 50
 
 
-def _bars(rows):
-    t0 = datetime(2026, 12, 7, 9, 30, tzinfo=ET)
-    return pd.DataFrame([{"t": t0 + timedelta(minutes=5 * i), "o": o, "h": h, "l": l, "c": c} for i, (o, h, l, c) in enumerate(rows)])
+def _bars(rows, start=None):
+    t0 = start or datetime(2026, 12, 7, 9, 30, tzinfo=ET)
+    return pd.DataFrame([
+        {"t": t0 + timedelta(minutes=5 * i), "o": o, "h": h, "l": l, "c": c, "v": 10_000}
+        for i, (o, h, l, c) in enumerate(rows)
+    ])
 
 
 def test_simulate_paths():
-    assert simulate(100, _bars([(100.6, 101, 100.5, 100.8)]), 0.5, 1.5)[0] == "target_at_open"
-    assert simulate(100, _bars([(98, 99, 97.5, 98)]), 0.5, 1.5)[0] == "stop_at_open"
+    assert simulate(100, _bars([(100.6, 101, 100.5, 100.8)]), 0.5, 1.5).result == "target_gap"
+    assert simulate(100, _bars([(98, 99, 97.5, 98)]), 0.5, 1.5).result == "stop_gap"
     # both levels inside one bar: assume the stop came first
-    res, ret = simulate(100, _bars([(100, 100.6, 98.4, 99)]), 0.5, 1.5)
-    assert res == "stop" and ret == -1.5
-    res, ret = simulate(100, _bars([(100, 100.2, 99.8, 100.1), (100.1, 100.3, 100.0, 100.2)]), 0.5, 1.5)
-    assert res == "close" and ret == pytest.approx(0.2)
+    r = simulate(100, _bars([(100, 100.6, 98.4, 99)]), 0.5, 1.5)
+    assert r.result == "stop" and r.ret == -1.5
+    r = simulate(100, _bars([(100, 100.2, 99.8, 100.1), (100.1, 100.3, 100.0, 100.2)]), 0.5, 1.5)
+    assert r.result == "close" and r.ret == pytest.approx(0.2)
+
+
+def _overnight_window():
+    """Scan day Fri Dec 4: after-hours flat, Monday premarket spikes to +0.8%,
+    then the regular session opens flat and sells off through the stop."""
+    from omi.timeutil import Session
+
+    sess = Session.build(datetime(2026, 12, 4).date(), "09:30", "16:00")
+    nxt = Session.build(datetime(2026, 12, 7).date(), "09:30", "16:00")
+    ah = _bars([(100, 100.1, 99.9, 100)] * 3, datetime(2026, 12, 4, 16, 0, tzinfo=ET))
+    pm = _bars([(100.2, 100.8, 100.1, 100.6), (100.6, 100.7, 100.3, 100.4)], datetime(2026, 12, 7, 8, 0, tzinfo=ET))
+    rth = _bars([(100.0, 100.2, 99.5, 99.6), (99.6, 99.7, 98.2, 98.4)], datetime(2026, 12, 7, 9, 30, tzinfo=ET))
+    return sess, nxt, ah, pm, rth
+
+
+def test_overnight_target_hit_in_premarket_counts():
+    from omi.tracking import bar_phase
+
+    sess, nxt, ah, pm, rth = _overnight_window()
+    window = pd.concat([ah, pm, rth], ignore_index=True)
+    phase_of = lambda t: bar_phase(t, sess, nxt)  # noqa: E731
+    full = simulate(100, window, 0.5, 1.5, phase_of)
+    assert full.result == "target" and full.phase == "premarket" and full.ret == 0.5
+    # the regular-session-only view misses it and records the stop instead
+    assert simulate(100, rth, 0.5, 1.5).result == "stop"
+
+
+def test_thin_premarket_print_is_not_a_fill():
+    from omi.tracking import bar_phase
+
+    sess, nxt, ah, pm, rth = _overnight_window()
+    pm["v"] = 300  # one odd-lot style print
+    window = pd.concat([ah, pm, rth], ignore_index=True)
+    r = simulate(100, window, 0.5, 1.5, lambda t: bar_phase(t, sess, nxt), min_ext_volume=2000)
+    assert r.result == "stop" and r.phase == "regular"
+
+
+def test_stop_in_after_hours():
+    from omi.tracking import bar_phase
+
+    sess, nxt, ah, pm, rth = _overnight_window()
+    ah = ah.astype({"o": float, "h": float, "l": float, "c": float})
+    ah.loc[1, ["o", "h", "l", "c"]] = [100.0, 100.0, 98.3, 98.4]
+    window = pd.concat([ah, pm, rth], ignore_index=True)
+    r = simulate(100, window, 0.5, 1.5, lambda t: bar_phase(t, sess, nxt))
+    assert r.result == "stop" and r.phase == "after_hours"
+
+
+def test_costs_reduce_returns_and_extended_exits_cost_more():
+    from omi.tracking import trade_cost_pct
+
+    costs = {"default_spread_bps": 20, "slippage_bps_per_side": 3, "commission_bps_per_side": 0,
+             "extended_hours_spread_multiplier": 2.5}
+    reg = trade_cost_pct(10, "regular", costs)
+    ext = trade_cost_pct(10, "premarket", costs)
+    assert reg == pytest.approx((5 + 5 + 6) / 100)
+    assert ext == pytest.approx((5 + 12.5 + 6) / 100)
+    assert trade_cost_pct(None, "regular", costs) == pytest.approx((10 + 10 + 6) / 100)
 
 
 def test_classify_gap():
@@ -136,3 +197,100 @@ def test_alpaca_parsers():
     assert snap.price_time.hour == 15  # 20:40 UTC is 15:40 ET in December
     df = bars_to_frame([{"t": "2026-12-04T14:30:00Z", "o": 1, "h": 2, "l": 0.5, "c": 1.5, "v": 100, "vw": 1.2}])
     assert str(df["t"].dt.tz) == "America/New_York" and df["t"].iloc[0].hour == 9
+
+
+
+# ---------------------------------------------------------------- spread source
+def _snap(spread_bps, age_min, now):
+    from omi.data.models import Snapshot
+
+    mid = 100.0
+    half = mid * spread_bps / 2e4
+    return Snapshot("X", price=mid, bid=mid - half, ask=mid + half, quote_time=now - timedelta(minutes=age_min))
+
+
+def test_current_quote_preferred_over_delayed():
+    from omi.scan import choose_spread
+
+    now = datetime(2026, 12, 4, 15, 40, tzinfo=ET)
+    s, src = choose_spread(_snap(8, 16, now), _snap(30, 1, now), now, timedelta(minutes=5), free_plan=True)
+    assert src == "live_iex" and s == pytest.approx(30, rel=0.01)
+    s, src = choose_spread(_snap(8, 16, now), _snap(30, 9, now), now, timedelta(minutes=5), free_plan=True)
+    assert src == "delayed_sip" and s == pytest.approx(8, rel=0.01)
+    s, src = choose_spread(None, None, now, timedelta(minutes=5), True)
+    assert s is None and src == "missing"
+    s, src = choose_spread(_snap(8, 1, now), _snap(9, 1, now), now, timedelta(minutes=5), free_plan=False)
+    assert src == "live_sip"
+
+
+def _features(**kw):
+    from omi.analysis.technical import Features
+
+    base = dict(symbol="X", price=50, prev_close=48, pct=4.2, day_open=48.5, day_high=50.2, day_low=48.3,
+                rvol=2.0, projected_dollar_volume=80e6, gap_median_pct=0.5, gap_p90_pct=1.5)
+    base.update(kw)
+    return Features(**base)
+
+
+def test_wide_iex_spread_alone_does_not_veto():
+    from omi.analysis.scoring import score_execution
+
+    f = _features(spread_bps=90, spread_source="live_iex", spread_delayed_bps=12)
+    _, _, cons, vetoes = score_execution(f, 0.75, 60)
+    assert not vetoes and any("uncertain" in c for c in cons)
+    f = _features(spread_bps=90, spread_source="live_iex", spread_delayed_bps=80)
+    assert score_execution(f, 0.75, 60)[3]
+    f = _features(spread_bps=90, spread_source="live_sip")
+    assert score_execution(f, 0.75, 60)[3]
+
+
+# ---------------------------------------------------------------- earnings headlines
+@pytest.mark.parametrize(
+    "headline,expected",
+    [
+        ("XYZ Q3 EPS misses estimates as margins shrink", "earnings_miss"),
+        ("XYZ quarterly revenue falls short of analyst expectations", "earnings_miss"),
+        ("XYZ beats estimates but cuts full-year guidance", "earnings_mixed"),
+        ("XYZ tops Q3 views, lowers outlook on weak demand", "earnings_mixed"),
+        ("XYZ lowers full-year revenue forecast", "guidance_cut"),
+        ("XYZ reports third quarter results", "earnings_unclear"),
+        ("XYZ raises full-year guidance after strong quarter", "earnings_beat"),
+        ("XYZ Q3 revenue beats estimates", "earnings_beat"),
+        ("XYZ beats estimates, announces $200M public offering", "dilution"),
+    ],
+)
+def test_earnings_priority(headline, expected):
+    from omi.analysis.catalysts import resolve
+
+    assert resolve(classify_headline(headline))[0] == expected
+
+
+def test_negative_earnings_never_scores_as_positive_catalyst():
+    from omi.analysis.scoring import score_catalyst
+
+    t0 = datetime(2026, 12, 3, 16, 0, tzinfo=ET)
+    fresh = t0 + timedelta(hours=14)
+    miss = assess("XYZ", [NewsItem("XYZ Q3 earnings miss estimates", fresh, ["XYZ"])], t0)
+    assert miss.polarity < 0 and score_catalyst(miss)[0] <= 1.5
+    # a positive headline next to a fresh miss is capped, and the conflict is named
+    both = assess("XYZ", [
+        NewsItem("XYZ Q3 earnings miss estimates", fresh, ["XYZ"]),
+        NewsItem("Analyst upgrades XYZ to Buy", fresh + timedelta(minutes=30), ["XYZ"]),
+    ], t0)
+    score, _, cons = score_catalyst(both)
+    assert "earnings_miss" in both.flags and score <= 2.5 and any("conflicting" in c for c in cons)
+    unclear = assess("XYZ", [NewsItem("XYZ reports third quarter results", fresh, ["XYZ"])], t0)
+    assert score_catalyst(unclear)[0] == 2.5
+
+
+# ---------------------------------------------------------------- missing data
+def test_missing_inputs_are_uncertain_not_neutral():
+    from omi.analysis.scoring import confidence_label, score_execution, score_volume
+
+    assert score_volume(_features(rvol=None))[0] < 3
+    assert score_execution(_features(spread_bps=None, gap_p90_pct=None), 0.75, 60)[0] < 3
+    cfg = {"critical": ["earnings_calendar", "spread", "rvol"], "important": ["gap_history", "profile", "news", "live_price"]}
+    assert confidence_label([], cfg) == "High"
+    assert confidence_label(["profile"], cfg) == "Medium"
+    assert confidence_label(["profile", "news"], cfg) == "Low"
+    assert confidence_label(["earnings_calendar"], cfg) == "Low"

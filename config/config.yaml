@@ -45,6 +45,24 @@ scoring:
 trade_plan:
   targets_pct: [0.5, 1.0]        # the 0.5-1% objective
   stop_pct: 1.5                  # reference stop used for outcome tracking
+  # Outcome tracking covers after-hours, premarket and the next session.
+  # Extended-hours 5-minute bars below this volume cannot trigger a target or
+  # stop: a single odd print in a thin premarket is not a dependable fill.
+  min_extended_bar_volume: 2000
+
+costs:                           # used to turn gross outcome returns into net returns
+  default_spread_bps: 20         # when the scan had no spread for the stock
+  slippage_bps_per_side: 3
+  commission_bps_per_side: 0
+  extended_hours_spread_multiplier: 2.5   # exits before 09:30 or after 16:00 pay a wider spread
+
+confidence:
+  # Inputs that matter for an overnight decision. Missing critical inputs block
+  # a "Candidate" verdict; missing ones lower the layer score instead of
+  # receiving a neutral 3.
+  critical: [earnings_calendar, spread, rvol]
+  important: [gap_history, profile, news, live_price]
+  live_quote_max_age_minutes: 5  # a quote older than this is not "current"
 
 schedule:
   # Times are US/Eastern. GitHub cron runs in UTC, so each job is scheduled twice

@@ -6,6 +6,7 @@ the table layout is deliberately plain so it ports directly.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -62,6 +63,9 @@ CREATE TABLE IF NOT EXISTS candidates (
     headline_source TEXT,
     headline_url TEXT,
     headline_time TEXT,
+    spread_source TEXT,
+    confidence TEXT,
+    missing TEXT,
     pros TEXT,
     cons TEXT,
     vetoes TEXT,
@@ -89,10 +93,21 @@ CREATE TABLE IF NOT EXISTS outcomes (
     max_up_pct REAL,
     max_down_pct REAL,
     close_to_close_pct REAL,
+    ext_max_up_pct REAL,
+    ext_max_down_pct REAL,
+    spread_bps_assumed REAL,
     result_05 TEXT,
+    phase_05 TEXT,
     ret_05 REAL,
+    net_05 REAL,
+    rth_result_05 TEXT,
+    rth_ret_05 REAL,
     result_10 TEXT,
+    phase_10 TEXT,
     ret_10 REAL,
+    net_10 REAL,
+    rth_result_10 TEXT,
+    rth_ret_10 REAL,
     PRIMARY KEY (run_date, symbol)
 );
 CREATE TABLE IF NOT EXISTS followups (
@@ -122,6 +137,29 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.conn() as c:
             c.executescript(SCHEMA)
+            self._migrate(c)
+
+    @staticmethod
+    def _migrate(c: sqlite3.Connection) -> None:
+        """Add columns introduced after a database was first created."""
+        expected = {}
+        for stmt in SCHEMA.split(";"):
+            if "CREATE TABLE" not in stmt:
+                continue
+            name = stmt.split("EXISTS")[1].split("(")[0].strip()
+            body = stmt[stmt.index("(") + 1 : stmt.rindex(")")]
+            body = re.sub(r"PRIMARY KEY\s*\([^)]*\)", "", body)
+            cols = []
+            for part in body.split(","):
+                tokens = part.split()
+                if len(tokens) >= 2:
+                    cols.append((tokens[0], tokens[1]))
+            expected[name] = cols
+        for table, cols in expected.items():
+            have = {r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}
+            for col, typ in cols:
+                if col not in have:
+                    c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
 
     @contextmanager
     def conn(self) -> Iterator[sqlite3.Connection]:

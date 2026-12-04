@@ -18,28 +18,72 @@ log = logging.getLogger(__name__)
 
 
 # ----------------------------------------------------------------------- outcomes
-def simulate(entry: float, bars: pd.DataFrame, target_pct: float, stop_pct: float) -> tuple[str, float]:
-    """Enter at the scan day's official close, hold into the next session.
+EXTENDED = ("after_hours", "premarket")
 
-    Returns (result, return %). If a 5-minute bar touches both levels we assume
-    the stop came first (conservative). Gaps through a level fill at the open.
+
+@dataclass
+class SimResult:
+    result: str            # target | target_gap | stop | stop_gap | close | no_data
+    ret: float             # gross return %, before costs
+    phase: str = ""        # after_hours | premarket | regular: when the exit happened
+    exit_time: datetime | None = None
+
+
+def bar_phase(ts: datetime, entry_session, next_session) -> str:
+    ts = to_et(ts)
+    if ts.date() == entry_session.day and ts >= entry_session.close:
+        return "after_hours"
+    if ts < next_session.open:
+        return "premarket"
+    return "regular"
+
+
+def simulate(
+    entry: float,
+    bars: pd.DataFrame,
+    target_pct: float,
+    stop_pct: float,
+    phase_of=None,
+    min_ext_volume: float = 0,
+) -> SimResult:
+    """Enter at the scan day's close and hold until the next session's close.
+
+    `bars` should cover the whole holding window: after-hours of the scan day,
+    premarket of the next day and the next regular session. A bar that opens
+    beyond a level fills at its open (gap-through). A bar that touches both
+    levels counts as a stop (conservative). Extended-hours bars with volume
+    below `min_ext_volume` shares are ignored as triggers: one odd print in a
+    thin premarket is not a fill you could have relied on.
     """
+    if bars is None or bars.empty:
+        return SimResult("no_data", 0.0)
+    phase_of = phase_of or (lambda t: "regular")
     tgt = entry * (1 + target_pct / 100)
     stp = entry * (1 - stop_pct / 100)
-    if bars.empty:
-        return "no_data", 0.0
-    o = float(bars.iloc[0]["o"])
-    if o >= tgt:
-        return "target_at_open", (o / entry - 1) * 100
-    if o <= stp:
-        return "stop_at_open", (o / entry - 1) * 100
     for _, b in bars.iterrows():
-        hit_t, hit_s = b["h"] >= tgt, b["l"] <= stp
-        if hit_s:
-            return "stop", -stop_pct
-        if hit_t:
-            return "target", target_pct
-    return "close", (float(bars.iloc[-1]["c"]) / entry - 1) * 100
+        ph = phase_of(b["t"])
+        if ph in EXTENDED and float(b.get("v", 0) or 0) < min_ext_volume:
+            continue
+        o = float(b["o"])
+        if o <= stp:
+            return SimResult("stop_gap", (o / entry - 1) * 100, ph, b["t"])
+        if o >= tgt:
+            return SimResult("target_gap", (o / entry - 1) * 100, ph, b["t"])
+        if b["l"] <= stp:
+            return SimResult("stop", -stop_pct, ph, b["t"])
+        if b["h"] >= tgt:
+            return SimResult("target", target_pct, ph, b["t"])
+    last = bars.iloc[-1]
+    return SimResult("close", (float(last["c"]) / entry - 1) * 100, phase_of(last["t"]), last["t"])
+
+
+def trade_cost_pct(spread_bps: float | None, exit_phase: str, costs: dict) -> float:
+    """Round-trip cost in %: half the spread in and out, slippage and commission
+    on both sides. Exits in extended hours pay a wider spread."""
+    s = spread_bps if spread_bps is not None else costs["default_spread_bps"]
+    exit_mult = costs["extended_hours_spread_multiplier"] if exit_phase in EXTENDED else 1.0
+    bps = s / 2 + s / 2 * exit_mult + 2 * costs["slippage_bps_per_side"] + 2 * costs["commission_bps_per_side"]
+    return bps / 100
 
 
 def run_outcomes(cfg: Config, md, store: Store, now: datetime) -> list[str]:
@@ -48,6 +92,8 @@ def run_outcomes(cfg: Config, md, store: Store, now: datetime) -> list[str]:
     cal = load_calendar(md, now.date())
     targets = cfg["trade_plan"]["targets_pct"]
     stop = cfg["trade_plan"]["stop_pct"]
+    costs = cfg["costs"]
+    min_ext_vol = cfg["trade_plan"].get("min_extended_bar_volume", 0)
     delay = timedelta(minutes=cfg["data"]["sip_delay_minutes"] if cfg.free_plan else 1)
     done = []
     for run_date in store.pending_outcome_dates():
@@ -59,7 +105,9 @@ def run_outcomes(cfg: Config, md, store: Store, now: datetime) -> list[str]:
         rows = store.candidates(run_date, "final", ("Candidate", "Watch", "Avoid"))
         syms = [r["symbol"] for r in rows]
         daily = md.bars(syms, "1Day", sess.open - timedelta(days=3), nxt.close, adjustment="raw")
-        intra = md.bars(syms, "5Min", nxt.open, nxt.close)
+        # Whole holding window: scan-day after-hours, next-day premarket, next regular session.
+        intra = md.bars(syms, "5Min", sess.close, nxt.close)
+        phase_of = lambda t: bar_phase(t, sess, nxt)  # noqa: E731
         for r in rows:
             s = r["symbol"]
             dd = daily.get(s)
@@ -69,41 +117,63 @@ def run_outcomes(cfg: Config, md, store: Store, now: datetime) -> list[str]:
             if day_rows.empty:
                 continue
             entry = float(day_rows.iloc[-1]["c"])
-            nb = session_bars(intra.get(s, pd.DataFrame()), nxt.open, nxt.close)
-            if nb.empty:
+            window = intra.get(s, pd.DataFrame())
+            if window is None or window.empty:
                 continue
-            res05, ret05 = simulate(entry, nb, targets[0], stop)
-            res10, ret10 = simulate(entry, nb, targets[-1], stop)
-            store.save_outcome({
+            window = window[(window["t"] >= sess.close) & (window["t"] < nxt.close)].reset_index(drop=True)
+            rth = session_bars(window, nxt.open, nxt.close)
+            if rth.empty:
+                continue
+            ext = window[window["t"] < nxt.open]
+            row = {
                 "run_date": run_date, "symbol": s, "verdict": r["verdict"], "score": r["score"],
                 "entry_close": entry, "next_date": nxt.day.isoformat(),
-                "next_open": float(nb.iloc[0]["o"]), "next_high": float(nb["h"].max()),
-                "next_low": float(nb["l"].min()), "next_close": float(nb.iloc[-1]["c"]),
-                "gap_pct": round((float(nb.iloc[0]["o"]) / entry - 1) * 100, 3),
-                "max_up_pct": round((float(nb["h"].max()) / entry - 1) * 100, 3),
-                "max_down_pct": round((float(nb["l"].min()) / entry - 1) * 100, 3),
-                "close_to_close_pct": round((float(nb.iloc[-1]["c"]) / entry - 1) * 100, 3),
-                "result_05": res05, "ret_05": round(ret05, 3),
-                "result_10": res10, "ret_10": round(ret10, 3),
-            })
+                "next_open": float(rth.iloc[0]["o"]), "next_high": float(rth["h"].max()),
+                "next_low": float(rth["l"].min()), "next_close": float(rth.iloc[-1]["c"]),
+                "gap_pct": round((float(rth.iloc[0]["o"]) / entry - 1) * 100, 3),
+                "max_up_pct": round((float(window["h"].max()) / entry - 1) * 100, 3),
+                "max_down_pct": round((float(window["l"].min()) / entry - 1) * 100, 3),
+                "ext_max_up_pct": round((float(ext["h"].max()) / entry - 1) * 100, 3) if not ext.empty else None,
+                "ext_max_down_pct": round((float(ext["l"].min()) / entry - 1) * 100, 3) if not ext.empty else None,
+                "close_to_close_pct": round((float(rth.iloc[-1]["c"]) / entry - 1) * 100, 3),
+                "spread_bps_assumed": r.get("spread_bps") if r.get("spread_bps") is not None else costs["default_spread_bps"],
+            }
+            for tag, tp in (("05", targets[0]), ("10", targets[-1])):
+                full = simulate(entry, window, tp, stop, phase_of, min_ext_vol)
+                regular = simulate(entry, rth, tp, stop)
+                cost = trade_cost_pct(r.get("spread_bps"), full.phase, costs)
+                row[f"result_{tag}"] = full.result
+                row[f"phase_{tag}"] = full.phase
+                row[f"ret_{tag}"] = round(full.ret, 3)
+                row[f"net_{tag}"] = round(full.ret - cost, 3)
+                row[f"rth_result_{tag}"] = regular.result
+                row[f"rth_ret_{tag}"] = round(regular.ret, 3)
+            store.save_outcome(row)
         done.append(run_date)
     return done
 
 
 def weekly_stats(store: Store, since: str | None = None) -> pd.DataFrame:
+    """Per-verdict results. Hit rates and net returns use the full overnight
+    window (after-hours + premarket + next session); rth_* columns use the
+    regular session only, for comparison."""
     df = store.outcomes(since)
     if df.empty:
         return df
-    df["hit_05"] = df["result_05"].str.startswith("target")
-    df["hit_10"] = df["result_10"].str.startswith("target")
+    hit = lambda col: df[col].fillna("").str.startswith("target")  # noqa: E731
+    df["hit_05"] = hit("result_05")
+    df["hit_10"] = hit("result_10")
+    df["rth_hit_05"] = hit("rth_result_05")
+    df["ext_exit_05"] = df["phase_05"].isin(EXTENDED)
     g = df.groupby("verdict").agg(
         n=("symbol", "count"),
         hit_05=("hit_05", "mean"),
-        avg_ret_05=("ret_05", "mean"),
+        net_05=("net_05", "mean"),
+        rth_hit_05=("rth_hit_05", "mean"),
+        ext_exit_05=("ext_exit_05", "mean"),
         hit_10=("hit_10", "mean"),
-        avg_ret_10=("ret_10", "mean"),
+        net_10=("net_10", "mean"),
         avg_gap=("gap_pct", "mean"),
-        avg_c2c=("close_to_close_pct", "mean"),
         worst_low=("max_down_pct", "min"),
     )
     order = [v for v in ("Candidate", "Watch", "Avoid") if v in g.index]
@@ -189,7 +259,7 @@ def run_followup(cfg: Config, md, fund, store: Store, now: datetime) -> Followup
     _, res.spy_gap, _ = gap_of("SPY")
     _, res.qqq_gap, _ = gap_of("QQQ")
     news = md.news(syms, sess.close, now) if syms else []
-    earnings = fund.earnings(today, today) if (fund is not None and syms) else []
+    earnings = (fund.earnings(today, today) or []) if (fund is not None and syms) else []
     earn_today = {e.symbol for e in earnings if e.date == today.isoformat()}
     for r in rows:
         s = r["symbol"]

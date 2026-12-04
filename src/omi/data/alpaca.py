@@ -134,6 +134,7 @@ class AlpacaClient:
             day_volume=db.get("v"),
             bid=lq.get("bp"),
             ask=lq.get("ap"),
+            quote_time=_ts(lq.get("t")),
         )
 
     # ------------------------------------------------------------------ bars

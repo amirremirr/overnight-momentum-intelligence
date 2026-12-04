@@ -54,6 +54,39 @@ def sector_for(industry: str, mapping: dict[str, str]) -> str | None:
     return None
 
 
+def choose_spread(snap: Snapshot | None, live: Snapshot | None, now: datetime, max_age: timedelta, free_plan: bool) -> tuple[float | None, str]:
+    """Prefer the current quote. On the free plan the current quote is IEX's own
+    book: IEX's bid can't be above the national best bid nor its ask below the
+    national best offer, so its spread is an upper bound on the real (NBBO)
+    spread. Only if no current quote exists do we fall back to the ~15-minute-old
+    NBBO from the delayed snapshot."""
+    if live is not None and live.spread_bps is not None and live.quote_time is not None and now - live.quote_time <= max_age:
+        return live.spread_bps, ("live_iex" if free_plan else "live_sip")
+    if snap is not None and snap.spread_bps is not None:
+        fresh = snap.quote_time is not None and now - snap.quote_time <= max_age
+        return snap.spread_bps, ("live_sip" if (fresh and not free_plan) else "delayed_sip")
+    return None, "missing"
+
+
+def missing_inputs(f: Features, prof: Profile | None, earnings_known: bool, news_known: bool, live_price_used: bool) -> list[str]:
+    miss = []
+    if not earnings_known:
+        miss.append("earnings_calendar")
+    if f.spread_bps is None:
+        miss.append("spread")
+    if f.rvol is None:
+        miss.append("rvol")
+    if f.gap_p90_pct is None:
+        miss.append("gap_history")
+    if prof is None or prof.market_cap_musd is None:
+        miss.append("profile")
+    if not news_known:
+        miss.append("news")
+    if not live_price_used:
+        miss.append("live_price")
+    return miss
+
+
 def load_calendar(md, today) -> Calendar:
     start, end = default_calendar_range(today)
     return Calendar(md.calendar(start, end))
@@ -151,15 +184,25 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
 
     # 2. snapshot pre-filter (cheap: one call per 200 symbols) ----------------
     snaps = md.snapshots(sorted(universe | set(market_syms)))
+    # On the free plan the full-market snapshot is ~15 minutes old, so a stock that
+    # moved into range in the last 15 minutes would be missed. A second, real-time
+    # pass on IEX prices (vs the official previous close) catches those late entrants.
+    live: dict[str, Snapshot] = {}
+    if not replay:
+        live = md.realtime_prices(sorted(universe | set(market_syms))) if cfg.free_plan else {}
     pre: list[tuple[str, float]] = []
     lo, hi = f_cfg["min_pct"] - 1.5, f_cfg["max_pct"] + 3.0
     for sym in universe:
         s = snaps.get(sym)
         if not s or not s.price or not s.prev_close:
             continue
-        pct = s.pct or 0
+        pcts = [s.pct or 0]
+        lv = live.get(sym)
+        if lv and lv.price and lv.price_time and (now - lv.price_time) <= timedelta(minutes=20):
+            pcts.append((lv.price / s.prev_close - 1) * 100)
         dv = (s.day_volume or 0) * s.price
-        if sym in watch or (lo <= pct <= hi and s.price >= f_cfg["min_price"] * 0.8 and dv >= f_cfg["min_today_dollar_volume"] * 0.3):
+        in_range = any(lo <= p <= hi for p in pcts)
+        if sym in watch or (in_range and s.price >= f_cfg["min_price"] * 0.8 and dv >= f_cfg["min_today_dollar_volume"] * 0.3):
             pre.append((sym, dv))
     pre.sort(key=lambda x: (x[0] not in watch, -x[1]))
     symbols = [s for s, _ in pre[: f_cfg["max_candidates_deep_dive"]]]
@@ -168,7 +211,8 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
         run_date=today.isoformat(), mode=mode, session=session, next_session=nxt, now=now,
         data_through=None, market=MarketContext(), rows=[], n_universe=len(universe), n_prefiltered=len(symbols),
     )
-    live = {} if replay else md.realtime_prices(sorted(set(symbols) | set(market_syms)))
+    if not replay and not cfg.free_plan:
+        live = md.realtime_prices(sorted(set(symbols) | set(market_syms)))
     if replay:
         result.notes.append(f"Run outside market hours: replay of the {today:%a %d %b} session.")
     result.market = market_context(md, cfg, live, snaps)
@@ -197,6 +241,8 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
     intraday = md.bars(symbols, d_cfg["intraday_timeframe"], i_start, min(now, session.close))
 
     # 5. features -------------------------------------------------------------
+    quote_age = timedelta(minutes=cfg["confidence"]["live_quote_max_age_minutes"])
+    live_used: set[str] = set()
     feats: dict[str, Features] = {}
     for s in symbols:
         bars = intraday.get(s)
@@ -209,13 +255,14 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
         live_price = None
         if lv and lv.price and lv.price_time and (now - lv.price_time) <= timedelta(minutes=20):
             live_price = lv.price
+            live_used.add(s)
         snap = snaps.get(s)
-        spread = snap.spread_bps if snap else None
-        if spread is None and lv is not None:
-            spread = lv.spread_bps
+        spread, source = choose_spread(snap, lv, now, quote_age, cfg.free_plan)
         f = compute_features(s, today_bars, hist, daily[s], prev_close, live_price, spread, session.open, session.close)
         if f is None:
             continue
+        f.spread_source = source
+        f.spread_delayed_bps = snap.spread_bps if (snap and cfg.free_plan) else None
         if s in watch or f_cfg["min_pct"] <= f.pct <= f_cfg["max_pct"]:
             feats[s] = f
     if feats:
@@ -228,8 +275,18 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
             p = profiles.get(s)
             if s not in watch and (p is None or p.market_cap_musd is None):
                 feats.pop(s)
-    earnings = fund.earnings(today, today + timedelta(days=8)) if fund is not None else []
-    news = md.news(sorted(feats), now - timedelta(days=d_cfg["news_lookback_days"]), now) if feats else []
+    earnings = fund.earnings(today, today + timedelta(days=8)) if fund is not None else None
+    earnings_known = earnings is not None
+    if not earnings_known:
+        result.notes.append("Earnings calendar unavailable: no stock can be a Candidate today.")
+    try:
+        news = md.news(sorted(feats), now - timedelta(days=d_cfg["news_lookback_days"]), now) if feats else []
+        news_known = True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("news fetch failed: %s", exc)
+        news, news_known = [], False
+        result.notes.append("News feed unavailable: catalysts could not be checked.")
+    earnings = earnings or []
     fresh_since = prev.close if prev else session.open - timedelta(hours=17)
 
     # 7. score ----------------------------------------------------------------
@@ -244,7 +301,8 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
         code = category(f, prof, c, sector_pct)
         e_risk = earnings_risk(s, earnings, today, nxt.day if nxt else None)
         e_soon = upcoming_earnings(s, earnings, nxt.day if nxt else today)
-        card = build_scorecard(f, mtype, code, c, result.market, etf, e_risk, e_soon, result.macro_events, cfg.raw)
+        missing = missing_inputs(f, prof, earnings_known, news_known, live_price_used=(s in live_used) or replay)
+        card = build_scorecard(f, mtype, code, c, result.market, etf, e_risk, e_soon, result.macro_events, cfg.raw, missing)
         cards.append((s, card, mtype))
         details[s] = (f, prof, c, etf, sector_pct, mtype, code)
         if e_soon and not e_risk:
@@ -271,6 +329,7 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
             "catalyst": c.category, "catalyst_fresh": c.fresh, "headline": c.headline,
             "headline_source": c.source, "headline_url": c.url,
             "headline_time": c.published.isoformat() if c.published else None,
+            "spread_source": f.spread_source, "confidence": card.confidence, "missing": card.missing,
             "pros": card.pros, "cons": card.cons, "vetoes": card.vetoes,
             "data_through": f.data_through.isoformat() if f.data_through else None,
         })

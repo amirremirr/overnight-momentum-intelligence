@@ -154,3 +154,23 @@ def test_rows_record_spread_source_and_confidence(world):
     for r in res.rows:
         assert r["spread_source"] in {"live_iex", "live_sip", "delayed_sip", "missing"}
         assert r["confidence"] in {"High", "Medium", "Low"}
+
+
+def test_replay_uses_historical_spreads_and_daily_closes(tmp_path):
+    cfg = load_config()
+    saturday = datetime(2026, 12, 5, 10, 0, tzinfo=ET)
+    md = DemoMarket(DAY.date(), saturday)
+    real = md.snapshots
+
+    def weekend_quotes(symbols):
+        out = real(symbols)
+        for s in out.values():          # wide after-hours quotes on a weekend
+            if s.price:
+                s.bid, s.ask = s.price * 0.98, s.price * 1.02
+        return out
+
+    md.snapshots = weekend_quotes
+    res = run_scan(cfg, md, md, Store(tmp_path / "r.sqlite"), saturday, "final")
+    v = {r["symbol"]: r for r in res.rows}
+    assert v["NVDQ"]["spread_bps"] < 10 and v["NVDQ"]["spread_source"] == "delayed_sip"
+    assert res.market.spy_pct is not None

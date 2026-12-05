@@ -32,7 +32,7 @@ def _chunks(items: list[str], n: int) -> Iterable[list[str]]:
 def _ts(s: str | None) -> datetime | None:
     if not s:
         return None
-    return to_et(pd.Timestamp(s).to_pydatetime())
+    return to_et(pd.Timestamp(s).to_pydatetime(warn=False))
 
 
 class AlpacaClient:
@@ -136,6 +136,35 @@ class AlpacaClient:
             ask=lq.get("ap"),
             quote_time=_ts(lq.get("t")),
         )
+
+    # ------------------------------------------------------------------ quotes
+    def spread_at(self, symbols: list[str], ts: datetime, window_minutes: int = 2) -> dict[str, float]:
+        """Median NBBO spread (bps) over the `window_minutes` before `ts`, SIP feed.
+
+        Used for the free plan (ts = now - 16 min) and for replays (ts = a time
+        inside the replayed session). A median over many quotes is steadier than
+        the single latest quote in a snapshot.
+        """
+        cap = now_et() - self.sip_delay
+        ts = min(ts, cap)
+        out: dict[str, float] = {}
+        for sym in symbols:
+            try:
+                res = self.data.get("/v2/stocks/quotes", {
+                    "symbols": sym, "start": iso_utc(ts - timedelta(minutes=window_minutes)),
+                    "end": iso_utc(ts), "limit": 200, "feed": "sip", "sort": "desc",
+                })
+            except HttpError as exc:
+                log.warning("quotes %s failed: %s", sym, exc)
+                continue
+            spreads = []
+            for q in (res.get("quotes") or {}).get(sym, []):
+                bid, ask = q.get("bp") or 0, q.get("ap") or 0
+                if bid > 0 and ask >= bid:
+                    spreads.append((ask - bid) / ((ask + bid) / 2) * 1e4)
+            if spreads:
+                out[sym] = float(pd.Series(spreads).median())
+        return out
 
     # ------------------------------------------------------------------ bars
     def bars(

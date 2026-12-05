@@ -54,7 +54,14 @@ def sector_for(industry: str, mapping: dict[str, str]) -> str | None:
     return None
 
 
-def choose_spread(snap: Snapshot | None, live: Snapshot | None, now: datetime, max_age: timedelta, free_plan: bool) -> tuple[float | None, str]:
+def choose_spread(
+    snap: Snapshot | None,
+    live: Snapshot | None,
+    now: datetime,
+    max_age: timedelta,
+    free_plan: bool,
+    nbbo_median: float | None = None,
+) -> tuple[float | None, str]:
     """Prefer the current quote. On the free plan the current quote is IEX's own
     book: IEX's bid can't be above the national best bid nor its ask below the
     national best offer, so its spread is an upper bound on the real (NBBO)
@@ -62,6 +69,8 @@ def choose_spread(snap: Snapshot | None, live: Snapshot | None, now: datetime, m
     NBBO from the delayed snapshot."""
     if live is not None and live.spread_bps is not None and live.quote_time is not None and now - live.quote_time <= max_age:
         return live.spread_bps, ("live_iex" if free_plan else "live_sip")
+    if nbbo_median is not None:
+        return nbbo_median, "delayed_sip"
     if snap is not None and snap.spread_bps is not None:
         fresh = snap.quote_time is not None and now - snap.quote_time <= max_age
         return snap.spread_bps, ("live_sip" if (fresh and not free_plan) else "delayed_sip")
@@ -124,6 +133,27 @@ def market_context(md, cfg: Config, live: dict[str, Snapshot], snaps: dict[str, 
         v = pct(etf)
         if v is not None:
             m.sector_pcts[etf] = round(v, 2)
+    return m
+
+
+def replay_market_context(md, cfg: Config, session: Session, syms: list[str]) -> MarketContext | None:
+    """Session close vs previous close from daily bars (snapshots would include
+    after-hours and weekend trades)."""
+    bars = md.bars(syms, "1Day", session.open - timedelta(days=10), session.close + timedelta(hours=1))
+    pcts: dict[str, float] = {}
+    for sym, d in bars.items():
+        d = d[d["t"].dt.date <= session.day]
+        if len(d) >= 2 and d["t"].iloc[-1].date() == session.day:
+            pcts[sym] = (float(d["c"].iloc[-1]) / float(d["c"].iloc[-2]) - 1) * 100
+    if "SPY" not in pcts:
+        return None
+    m = MarketContext(
+        spy_pct=pcts.get("SPY"), qqq_pct=pcts.get("QQQ"), iwm_pct=pcts.get("IWM"),
+        vixy_pct=pcts.get("VIXY"), tlt_pct=pcts.get("TLT"),
+    )
+    for etf in sorted(set(cfg["sector_etfs"].values())):
+        if etf in pcts:
+            m.sector_pcts[etf] = round(pcts[etf], 2)
     return m
 
 
@@ -216,6 +246,8 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
     if replay:
         result.notes.append(f"Run outside market hours: replay of the {today:%a %d %b} session.")
     result.market = market_context(md, cfg, live, snaps)
+    if replay:
+        result.market = replay_market_context(md, cfg, session, market_syms) or result.market
     result.macro_events = macro_events_for(cfg, nxt.day) if nxt else []
     if not symbols:
         result.notes.append("No stocks passed the pre-filter today.")
@@ -243,6 +275,13 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
     # 5. features -------------------------------------------------------------
     quote_age = timedelta(minutes=cfg["confidence"]["live_quote_max_age_minutes"])
     live_used: set[str] = set()
+    # Historical NBBO spreads: in a replay the snapshot quote is an after-hours or
+    # weekend quote, so measure 20 minutes before that session's close instead.
+    nbbo: dict[str, float] = {}
+    if replay:
+        nbbo = md.spread_at(symbols, session.close - timedelta(minutes=20))
+    elif cfg.free_plan:
+        nbbo = md.spread_at(symbols, now - timedelta(minutes=cfg["data"]["sip_delay_minutes"]))
     feats: dict[str, Features] = {}
     for s in symbols:
         bars = intraday.get(s)
@@ -257,12 +296,13 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
             live_price = lv.price
             live_used.add(s)
         snap = snaps.get(s)
-        spread, source = choose_spread(snap, lv, now, quote_age, cfg.free_plan)
+        spread, source = choose_spread(snap, lv, now, quote_age, cfg.free_plan, nbbo.get(s))
         f = compute_features(s, today_bars, hist, daily[s], prev_close, live_price, spread, session.open, session.close)
         if f is None:
             continue
         f.spread_source = source
-        f.spread_delayed_bps = snap.spread_bps if (snap and cfg.free_plan) else None
+        if cfg.free_plan or replay:
+            f.spread_delayed_bps = nbbo.get(s, snap.spread_bps if snap else None)
         if s in watch or f_cfg["min_pct"] <= f.pct <= f_cfg["max_pct"]:
             feats[s] = f
     if feats:

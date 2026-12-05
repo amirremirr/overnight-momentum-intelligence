@@ -227,6 +227,10 @@ class DemoMarket:
     def snapshots(self, symbols: list[str]) -> dict[str, Snapshot]:
         return {s: self._snap(s, self.now - self.delay) for s in symbols if s in self._intraday}
 
+    def spread_at(self, symbols: list[str], ts: datetime, window_minutes: int = 2) -> dict[str, float]:
+        specs = self._all_specs()
+        return {s: float(specs[s].spread_bps) for s in symbols if s in specs}
+
     def realtime_prices(self, symbols: list[str]) -> dict[str, Snapshot]:
         if self.now.date() > self.today and self.now.time() < time(9, 30):
             out = {}

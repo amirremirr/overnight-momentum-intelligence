@@ -28,7 +28,12 @@ CREATE TABLE IF NOT EXISTS runs (
     data_through TEXT,
     n_scanned INTEGER,
     n_scored INTEGER,
-    notes TEXT
+    notes TEXT,
+    strategy_version TEXT,
+    config_hash TEXT,
+    git_sha TEXT,
+    regime TEXT,
+    n_observations INTEGER
 );
 CREATE TABLE IF NOT EXISTS candidates (
     run_date TEXT NOT NULL,
@@ -78,7 +83,68 @@ CREATE TABLE IF NOT EXISTS candidates (
     cons TEXT,
     vetoes TEXT,
     data_through TEXT,
+    strategy_version TEXT,
+    regime TEXT,
     PRIMARY KEY (run_date, mode, symbol)
+);
+CREATE TABLE IF NOT EXISTS observations (
+    run_date TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    strategy_version TEXT,
+    regime TEXT,
+    stage TEXT,
+    reject_reason TEXT,
+    verdict TEXT,
+    score REAL,
+    snap_price REAL,
+    snap_pct REAL,
+    live_pct REAL,
+    snap_dollar_volume REAL,
+    snap_spread_bps REAL,
+    pct REAL,
+    adv20 REAL,
+    rvol REAL,
+    vwap_dist_pct REAL,
+    close_location REAL,
+    rsi_daily REAL,
+    atr_pct REAL,
+    move_atr REAL,
+    gap_p90_pct REAL,
+    spread_bps REAL,
+    momentum_type TEXT,
+    category TEXT,
+    catalyst TEXT,
+    market_cap_musd REAL,
+    PRIMARY KEY (run_date, mode, symbol)
+);
+CREATE TABLE IF NOT EXISTS obs_outcomes (
+    run_date TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    entry_close REAL,
+    next_date TEXT,
+    next_open REAL,
+    next_high REAL,
+    next_low REAL,
+    next_close REAL,
+    gap_pct REAL,
+    mfe_pct REAL,
+    mae_pct REAL,
+    c2c_pct REAL,
+    net_c2c_pct REAL,
+    spy_c2c_pct REAL,
+    excess_c2c_pct REAL,
+    PRIMARY KEY (run_date, symbol)
+);
+CREATE TABLE IF NOT EXISTS evaluations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    period_start TEXT,
+    period_end TEXT,
+    strategy_version TEXT,
+    n_sessions INTEGER,
+    conclusion TEXT,
+    payload TEXT
 );
 CREATE TABLE IF NOT EXISTS market (
     run_date TEXT NOT NULL,
@@ -116,6 +182,7 @@ CREATE TABLE IF NOT EXISTS outcomes (
     net_10 REAL,
     rth_result_10 TEXT,
     rth_ret_10 REAL,
+    ret_1030_pct REAL,
     PRIMARY KEY (run_date, symbol)
 );
 CREATE TABLE IF NOT EXISTS followups (
@@ -319,6 +386,58 @@ class Store:
                 "INSERT OR REPLACE INTO profiles(symbol, name, market_cap_musd, industry, exchange, fetched_at) VALUES (?,?,?,?,?,?)",
                 (p.symbol, p.name, p.market_cap_musd, p.industry, p.exchange, _utcnow().isoformat(timespec="seconds")),
             )
+
+    # ---------------------------------------------------------------- observations
+    def save_observations(self, run_date: str, mode: str, rows: list[dict]) -> None:
+        if not rows:
+            return
+        cols = sorted({k for r in rows for k in r})
+        with self.conn() as c:
+            c.execute("DELETE FROM observations WHERE run_date=? AND mode=?", (run_date, mode))
+            c.executemany(
+                f"INSERT INTO observations({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                [[_jsonable(r.get(k)) for k in cols] for r in rows],
+            )
+
+    def pending_observation_dates(self) -> list[str]:
+        q = """
+        SELECT DISTINCT o.run_date FROM observations o
+        WHERE o.mode='final'
+          AND NOT EXISTS (SELECT 1 FROM obs_outcomes x WHERE x.run_date=o.run_date)
+        ORDER BY o.run_date
+        """
+        with self.conn() as c:
+            return [r[0] for r in c.execute(q).fetchall()]
+
+    def observations_for(self, run_date: str, mode: str = "final") -> list[dict]:
+        with self.conn() as c:
+            return [dict(r) for r in c.execute(
+                "SELECT * FROM observations WHERE run_date=? AND mode=?", (run_date, mode)).fetchall()]
+
+    def save_obs_outcomes(self, rows: list[dict]) -> None:
+        if not rows:
+            return
+        cols = list(rows[0].keys())
+        with self.conn() as c:
+            c.executemany(
+                f"INSERT OR REPLACE INTO obs_outcomes({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                [[r[k] for k in cols] for r in rows],
+            )
+
+    def query(self, sql: str, params: tuple = ()) -> pd.DataFrame:
+        with self.conn() as c:
+            return pd.read_sql_query(sql, c, params=params)
+
+    def save_evaluation(self, row: dict) -> None:
+        cols = list(row.keys())
+        with self.conn() as c:
+            c.execute(f"INSERT INTO evaluations({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                      [_jsonable(row[k]) for k in cols])
+
+    def last_evaluation_end(self) -> str | None:
+        with self.conn() as c:
+            row = c.execute("SELECT MAX(period_end) FROM evaluations").fetchone()
+        return row[0] if row and row[0] else None
 
     # ---------------------------------------------------------------- language-model check
     def get_llm_cache(self, key: str) -> dict | None:

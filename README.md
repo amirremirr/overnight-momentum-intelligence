@@ -78,6 +78,10 @@ PYTHONPATH=src python -m omi scan --mode final --force --dry-run   # prints inst
 python -m pytest -q
 ```
 
+## Learning framework (observe, evaluate, then maybe change)
+
+Strategy v1.0 is frozen in `config/strategy_versions/v1.0.yaml`. Every scan records every stock it examined, including the ones it rejected and why. After the next session it records what each of them did. Every 5 trading days an evaluation report arrives in Telegram with a workbook. It shows whether the score ranks stocks, which factors, categories and filters go with better or worse results (net of costs, relative to SPY) and how strong the evidence is. It changes nothing: the normal conclusion is "Insufficient evidence. No strategy change recommended." Details, and the rules for future changes, are in [docs/ADAPTIVE_FRAMEWORK.md](docs/ADAPTIVE_FRAMEWORK.md).
+
 ## Where the data lives
 
 - The SQLite database (`runs`, `candidates`, `outcomes`, `followups`, `profiles`) is saved to the **`omi-data` branch** after every run. That branch is overwritten each time, so `main` stays small. The same branch holds **`omi_history.xlsx`**, which you can download from GitHub at any time.

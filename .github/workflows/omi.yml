@@ -29,7 +29,7 @@ on:
       task:
         description: "What to run"
         type: choice
-        options: [final, early, followup, outcomes, weekly, export, test-telegram]
+        options: [final, early, followup, outcomes, evaluate, weekly, export, test-telegram]
         default: final
       force:
         description: "Ignore the time window and the once-per-day check"

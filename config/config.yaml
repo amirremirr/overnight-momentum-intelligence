@@ -1,4 +1,12 @@
 # Overnight Momentum Intelligence: main configuration.
+#
+# STRATEGY VERSION. Everything below except the operational sections (schedule,
+# notify, alerts, review) is the strategy. A frozen copy of each version lives in
+# config/strategy_versions/. Every run records the version and a hash of these
+# settings; if you edit a strategy setting without bumping the version, runs are
+# labelled "<version>+modified" so results from different rules never get mixed.
+strategy:
+  version: "1.0"
 # Secrets (API keys, Telegram token) never go here. They come from environment
 # variables / GitHub Actions secrets. See README.md.
 
@@ -71,7 +79,24 @@ schedule:
   early:     {start: "14:35", end: "15:20"}
   final:     {start: "15:30", end: "16:29"}
   outcomes:  {start: "16:40", end: "17:39"}
-  weekly_day: Friday             # weekly scorecard is sent after Friday's outcomes job
+  # The weekly scorecard is replaced by the evaluation report (see review: below),
+  # sent after the outcomes job once 5 new trading sessions have outcomes.
+
+review:
+  # Learning framework, Stage 1-2: observe daily, evaluate periodically, change nothing automatically.
+  evaluate_every_trading_days: 5     # evaluation report cadence
+  min_obs_for_evidence: 60           # below this, a finding is "insufficient evidence"
+  min_days_for_evidence: 10          # distinct trading days needed before any finding counts
+  min_abs_t: 2.5                     # |t| needed (and same sign in both halves of the period)
+
+observation:
+  # Besides the stocks the scan analyses, record every stock in this broad band so
+  # the evaluator can see what the filters rejected (avoids learning only from
+  # stocks the strategy already likes).
+  min_pct: 0.0
+  max_pct: 20.0
+  min_price: 2.0
+  min_dollar_volume: 2000000         # snapshot dollar volume at scan time
 
 alerts:
   early_scan_enabled: true       # 14:45 ET pass that only messages if something scores high

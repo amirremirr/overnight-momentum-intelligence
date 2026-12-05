@@ -1,0 +1,158 @@
+# Frozen strategy v1.0. Do not edit: create a new version instead.
+# Baseline frozen 2026-12-05 before the learning framework; all live results so far use these rules.
+strategy:
+  version: '1.0'
+data:
+  alpaca_plan: free
+  sip_delay_minutes: 16
+  intraday_timeframe: 5Min
+  rvol_lookback_sessions: 10
+  daily_lookback_days: 90
+  news_lookback_days: 3
+universe:
+  scan_full_market: true
+  include_movers: true
+  exchanges:
+  - NYSE
+  - NASDAQ
+  - ARCA
+  - AMEX
+  - BATS
+  exclude_etfs: true
+  watchlist: []
+filters:
+  min_pct: 2.0
+  max_pct: 8.0
+  min_price: 5.0
+  min_avg_dollar_volume: 20000000
+  min_today_dollar_volume: 10000000
+  max_spread_bps: 60
+  max_candidates_deep_dive: 80
+scoring:
+  weights:
+    price: 0.25
+    volume: 0.2
+    catalyst: 0.2
+    market: 0.15
+    risk: 0.1
+    execution: 0.1
+  candidate_min: 65
+  watch_min: 50
+  max_candidates: 3
+  max_watch: 5
+trade_plan:
+  targets_pct:
+  - 0.5
+  - 1.0
+  stop_pct: 1.5
+  min_extended_bar_volume: 2000
+costs:
+  default_spread_bps: 20
+  slippage_bps_per_side: 3
+  commission_bps_per_side: 0
+  extended_hours_spread_multiplier: 2.5
+confidence:
+  critical:
+  - earnings_calendar
+  - spread
+  - rvol
+  important:
+  - gap_history
+  - profile
+  - news
+  - live_price
+  - catalyst_verified
+  live_quote_max_age_minutes: 5
+llm_check:
+  enabled: true
+  model: gpt-5.6-luna
+  fallback_models:
+  - gpt-5.4-nano
+  reasoning_effort: low
+  price_input_per_million: 0.2
+  price_output_per_million: 1.2
+  headlines_per_stock: 3
+  max_headlines_per_run: 90
+  batch_size: 30
+  monthly_budget_usd: 1.0
+  degrade_at_budget_share: 0.8
+sector_etfs:
+  semiconductors: SMH
+  technology: XLK
+  software: IGV
+  communication: XLC
+  media: XLC
+  biotechnology: XBI
+  pharmaceuticals: XLV
+  health: XLV
+  life sciences: XLV
+  banking: KRE
+  financial: XLF
+  insurance: XLF
+  energy: XLE
+  oil: XLE
+  utilities: XLU
+  real estate: XLRE
+  retail: XRT
+  consumer: XLY
+  automobiles: XLY
+  hotels: XLY
+  food: XLP
+  beverages: XLP
+  tobacco: XLP
+  aerospace: ITA
+  airlines: JETS
+  industrial: XLI
+  machinery: XLI
+  transportation: IYT
+  logistics: IYT
+  construction: XHB
+  building: XHB
+  metals: XME
+  mining: XME
+  chemicals: XLB
+  packaging: XLB
+  telecommunication: XLC
+  electrical: XLI
+market_symbols:
+- SPY
+- QQQ
+- IWM
+- DIA
+- VIXY
+- TLT
+issuer_aliases:
+  GM:
+  - GM
+  BMY:
+  - BMS
+  - Bristol Myers
+  META:
+  - Facebook
+  - Instagram
+  - WhatsApp
+  GOOGL:
+  - Google
+  - Alphabet
+  GOOG:
+  - Google
+  - Alphabet
+  BRK.B:
+  - Berkshire
+  JNJ:
+  - J&J
+  - Johnson & Johnson
+  PG:
+  - P&G
+  - Procter & Gamble
+  HPE:
+  - HPE
+  - Hewlett Packard Enterprise
+  AMD:
+  - AMD
+  IBM:
+  - IBM
+  UNH:
+  - UnitedHealth
+  LLY:
+  - Lilly

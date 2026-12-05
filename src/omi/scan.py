@@ -19,6 +19,8 @@ from .analysis.scoring import (
     upcoming_earnings,
 )
 from .analysis.technical import Features, compute_features, session_bars
+from .adaptive.regime import classify_regime
+from .adaptive.versioning import StrategyIdentity, identify
 from .config import Config
 from .data.models import Profile, Snapshot
 from .storage import Store
@@ -44,6 +46,9 @@ class ScanResult:
     earnings_watch: list[str] = field(default_factory=list)
     correlated: list[tuple[str, str, float]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    observations: dict = field(default_factory=dict)   # symbol -> funnel record (incl. rejected stocks)
+    regime: str = "unknown"
+    identity: StrategyIdentity | None = None
 
 
 def sector_for(industry: str, mapping: dict[str, str]) -> str | None:
@@ -242,25 +247,52 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
         live = md.realtime_prices(sorted(universe | set(market_syms))) if cfg.free_plan else {}
     pre: list[tuple[str, float]] = []
     lo, hi = f_cfg["min_pct"] - 1.5, f_cfg["max_pct"] + 3.0
+    o_cfg = cfg.get("observation") or {}
+    obs: dict[str, dict] = {}
+
+    def note(sym: str, **kw) -> None:
+        obs.setdefault(sym, {"symbol": sym}).update(kw)
+
     for sym in universe:
         s = snaps.get(sym)
         if not s or not s.price or not s.prev_close:
             continue
         pcts = [s.pct or 0]
         lv = live.get(sym)
+        live_pct = None
         if lv and lv.price and lv.price_time and (now - lv.price_time) <= timedelta(minutes=20):
-            pcts.append((lv.price / s.prev_close - 1) * 100)
+            live_pct = (lv.price / s.prev_close - 1) * 100
+            pcts.append(live_pct)
         dv = (s.day_volume or 0) * s.price
         in_range = any(lo <= p <= hi for p in pcts)
-        if sym in watch or (in_range and s.price >= f_cfg["min_price"] * 0.8 and dv >= f_cfg["min_today_dollar_volume"] * 0.3):
+        reason = None
+        if sym not in watch:
+            if not in_range:
+                reason = "pct_below_band" if max(pcts) < lo else "pct_above_band"
+            elif s.price < f_cfg["min_price"] * 0.8:
+                reason = "price_below_min"
+            elif dv < f_cfg["min_today_dollar_volume"] * 0.3:
+                reason = "low_dollar_volume_today"
+        if reason is None:
             pre.append((sym, dv))
+        in_band = (
+            max(pcts) >= o_cfg.get("min_pct", 0.0) and min(pcts) <= o_cfg.get("max_pct", 20.0)
+            and s.price >= o_cfg.get("min_price", 2.0) and dv >= o_cfg.get("min_dollar_volume", 2e6)
+        )
+        if in_band or reason is None:
+            note(sym, stage="prefilter", reject_reason=reason, snap_price=s.price, snap_pct=_r(s.pct, 3),
+                 live_pct=_r(live_pct, 3), snap_dollar_volume=round(dv), snap_spread_bps=_r(s.spread_bps, 1))
     pre.sort(key=lambda x: (x[0] not in watch, -x[1]))
     symbols = [s for s, _ in pre[: f_cfg["max_candidates_deep_dive"]]]
+    for s_, _ in pre[f_cfg["max_candidates_deep_dive"]:]:
+        note(s_, reject_reason="deep_dive_cap")
     log.info("pre-filter kept %d symbols", len(symbols))
     result = ScanResult(
         run_date=today.isoformat(), mode=mode, session=session, next_session=nxt, now=now,
         data_through=None, market=MarketContext(), rows=[], n_universe=len(universe), n_prefiltered=len(symbols),
     )
+    result.observations = obs
+    result.identity = identify(cfg.raw)
     if not replay and not cfg.free_plan:
         live = md.realtime_prices(sorted(set(symbols) | set(market_syms)))
     if replay:
@@ -269,6 +301,12 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
     if replay:
         result.market = replay_market_context(md, cfg, session, market_syms) or result.market
     result.macro_events = macro_events_for(cfg, nxt.day) if nxt else []
+    try:
+        spy = md.bars(["SPY"], "1Day", now - timedelta(days=60), session.open - timedelta(minutes=1), adjustment="split").get("SPY")
+        spy = spy[spy["t"].dt.date < today] if spy is not None else None
+        result.regime = classify_regime(spy, result.market.spy_pct, result.market.vixy_pct)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("regime classification failed: %s", exc)
     if not symbols:
         result.notes.append("No stocks passed the pre-filter today.")
         return result
@@ -281,10 +319,14 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
     for s in symbols:
         d = daily.get(s)
         if d is None or len(d) < 15:
+            note(s, stage="history", reject_reason="insufficient_history")
             continue
         adv = float((d["c"] * d["v"]).tail(20).mean())
+        note(s, stage="history", adv20=round(adv))
         if s in watch or adv >= f_cfg["min_avg_dollar_volume"]:
             keep.append(s)
+        else:
+            note(s, reject_reason="low_avg_dollar_volume")
     symbols = keep
 
     # 4. intraday bars: today + N prior sessions for relative volume ----------
@@ -306,6 +348,7 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
     for s in symbols:
         bars = intraday.get(s)
         if bars is None or bars.empty:
+            note(s, stage="intraday", reject_reason="no_intraday_data")
             continue
         today_bars = session_bars(bars, session.open, session.close)
         hist = {h.open: session_bars(bars, h.open, h.close) for h in hist_sessions}
@@ -319,12 +362,16 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
         spread, source = choose_spread(snap, lv, now, quote_age, cfg.free_plan, nbbo.get(s))
         f = compute_features(s, today_bars, hist, daily[s], prev_close, live_price, spread, session.open, session.close)
         if f is None:
+            note(s, stage="intraday", reject_reason="features_unavailable")
             continue
         f.spread_source = source
         if cfg.free_plan or replay:
             f.spread_delayed_bps = nbbo.get(s, snap.spread_bps if snap else None)
+        note(s, stage="range", **feature_fields(f))
         if s in watch or f_cfg["min_pct"] <= f.pct <= f_cfg["max_pct"]:
             feats[s] = f
+        else:
+            note(s, reject_reason="pct_out_of_range")
     if feats:
         result.data_through = max(f.data_through for f in feats.values() if f.data_through)
 
@@ -335,6 +382,7 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
             p = profiles.get(s)
             if s not in watch and (p is None or p.market_cap_musd is None):
                 feats.pop(s)
+                note(s, stage="profile", reject_reason="no_company_profile")
     earnings = fund.earnings(today, today + timedelta(days=8)) if fund is not None else None
     earnings_known = earnings is not None
     if not earnings_known:
@@ -435,11 +483,17 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
             "llm_about": c.llm_about or None, "llm_impact": c.llm_impact or None,
             "llm_event": c.llm_event or None, "llm_reason": c.llm_reason or None,
             "llm_materiality": c.llm_materiality or None,
+            "strategy_version": result.identity.version if result.identity else None, "regime": result.regime,
             "news_unverified": c.n_unverified + c.n_foreign,
             "spread_source": f.spread_source, "confidence": card.confidence, "missing": card.missing,
             "pros": card.pros, "cons": card.cons, "vetoes": card.vetoes,
             "data_through": f.data_through.isoformat() if f.data_through else None,
         })
+    for r in result.rows:
+        note(r["symbol"], stage="scored", verdict=r["verdict"], score=r["score"],
+             reject_reason=("veto: " + "; ".join(r["vetoes"])) if r["vetoes"] else None,
+             momentum_type=r["momentum_type"], category=r["category"], catalyst=r["catalyst"],
+             market_cap_musd=r["market_cap_musd"])
     picks = [r["symbol"] for r in result.rows if r["verdict"] in ("Candidate", "Watch")]
     result.correlated = correlations({s: details[s][0] for s in picks}, picks)
     # A lower-ranked pick that moves with a higher-ranked one is the same bet: say so.
@@ -451,6 +505,15 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
     return result
 
 
+def feature_fields(f: Features) -> dict:
+    """Scan-time features kept for every analysed stock, scored or rejected."""
+    return {
+        "pct": _r(f.pct, 3), "rvol": _r(f.rvol), "vwap_dist_pct": _r(f.vwap_dist_pct),
+        "close_location": _r(f.close_location), "rsi_daily": _r(f.rsi_daily, 1), "atr_pct": _r(f.atr_pct),
+        "move_atr": _r(f.move_atr), "gap_p90_pct": _r(f.gap_p90_pct), "spread_bps": _r(f.spread_bps, 1),
+    }
+
+
 def _r(x, nd: int = 2):
     if x is None or (isinstance(x, float) and math.isnan(x)):
         return None
@@ -459,8 +522,13 @@ def _r(x, nd: int = 2):
 
 def persist(store: Store, res: ScanResult) -> None:
     store.save_candidates(res.run_date, res.mode, res.rows)
+    version = res.identity.version if res.identity else None
+    store.save_observations(res.run_date, res.mode, [
+        {**o, "run_date": res.run_date, "mode": res.mode, "strategy_version": version, "regime": res.regime}
+        for o in res.observations.values()
+    ])
     store.save_market(res.run_date, res.mode, {
         "spy": res.market.spy_pct, "qqq": res.market.qqq_pct, "iwm": res.market.iwm_pct,
         "vixy": res.market.vixy_pct, "tlt": res.market.tlt_pct, "sectors": res.market.sector_pcts,
-        "tone": res.market.tone, "macro": res.macro_events,
+        "tone": res.market.tone, "macro": res.macro_events, "regime": res.regime,
     })

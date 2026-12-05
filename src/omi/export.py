@@ -7,7 +7,7 @@ import pandas as pd
 
 from .storage import Store
 
-SHEETS = ("candidates", "outcomes", "followups", "runs")
+SHEETS = ("candidates", "outcomes", "followups", "runs", "evaluations")
 
 
 def export_excel(store: Store, out_dir: Path, run_date: str | None = None) -> Path:

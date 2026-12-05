@@ -5,6 +5,8 @@
   python -m omi followup --scheduled              next-morning premarket check
   python -m omi outcomes --scheduled              evaluate past picks (+ weekly scorecard)
   python -m omi weekly                            send the scorecard now
+  python -m omi evaluate                          Stage 2 evaluation report now (changes nothing)
+  python -m omi freeze-strategy --note "..."      write config/strategy_versions/v<version>.yaml
   python -m omi export                            write exports/omi_history.xlsx
   python -m omi test-telegram                     send a test message
   python -m omi demo                              full run on synthetic data, no keys needed
@@ -56,7 +58,7 @@ class Notifier:
         self.tg = Telegram(s.telegram_token, s.telegram_chat_id) if (n.get("telegram") and s.telegram_token and s.telegram_chat_id) else None
         self.email = bool(n.get("email") and s.smtp_host)
 
-    def send(self, text: str, subject: str, attachment: Path | None = None) -> None:
+    def send(self, text: str, subject: str, attachment: Path | None = None, force_attach: bool = False) -> None:
         if self.dry_run or (self.tg is None and not self.email):
             print(report_to_plain(text))
             if not self.dry_run:
@@ -66,7 +68,7 @@ class Notifier:
         if self.tg:
             try:
                 self.tg.send(text)
-                if attachment and self.cfg["notify"].get("attach_excel"):
+                if attachment and (force_attach or self.cfg["notify"].get("attach_excel")):
                     self.tg.send_document(attachment, caption=subject)
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"telegram: {exc}")
@@ -109,8 +111,11 @@ def cmd_scan(cfg, md, fund, store, notifier, now, mode) -> None:
             store.finish_run(run_id, "skipped", notes="not a trading day")
             return
         persist(store, res)
+        ident = res.identity
         store.finish_run(
             run_id, "ok", run_date=res.run_date, n_scanned=res.n_universe, n_scored=res.n_scored,
+            strategy_version=ident.version if ident else None, config_hash=ident.config_hash if ident else None,
+            git_sha=ident.git_sha if ident else None, regime=res.regime, n_observations=len(res.observations),
             data_through=res.data_through.isoformat() if res.data_through else None,
         )
         if mode == "early":
@@ -137,12 +142,28 @@ def cmd_followup(cfg, md, fund, store, notifier, now) -> None:
     notifier.send(report.followup_report(fr, cfg.raw), f"OMI morning check {fr.today}")
 
 
-def cmd_outcomes(cfg, md, store, notifier, now, send_weekly: bool) -> None:
+def cmd_outcomes(cfg, md, store, notifier, now) -> None:
+    from .adaptive.evaluator import sessions_since_last_evaluation
+    from .adaptive.observer import run_observation_outcomes
+
     run_id = store.start_run(now.date().isoformat(), "outcomes")
     done = run_outcomes(cfg, md, store, now)
-    store.finish_run(run_id, "ok", notes=f"evaluated {', '.join(done) or 'nothing'}")
-    if send_weekly:
-        cmd_weekly(cfg, store, notifier, now)
+    obs_done = run_observation_outcomes(cfg, md, store, now)
+    store.finish_run(run_id, "ok", notes=f"scored: {', '.join(done) or 'nothing'}; observations: {', '.join(obs_done) or 'nothing'}")
+    every = int((cfg.get("review") or {}).get("evaluate_every_trading_days", 5))
+    if sessions_since_last_evaluation(store) >= every:
+        cmd_evaluate(cfg, store, notifier)
+
+
+def cmd_evaluate(cfg, store, notifier) -> None:
+    """Stage 2 review: report only, never changes settings."""
+    from .adaptive import reporting
+    from .adaptive.evaluator import evaluate
+
+    ev = evaluate(store, cfg.get("review") or {}, since=store.last_evaluation_end())
+    path = reporting.write_workbook(ev, cfg.export_dir)
+    notifier.send(reporting.telegram_text(ev), f"OMI evaluation {ev.period_end}", path, force_attach=True)
+    reporting.record(store, ev)
 
 
 def cmd_weekly(cfg, store, notifier, now) -> None:
@@ -192,6 +213,8 @@ def main(argv: list[str] | None = None) -> None:
         sp.add_argument("--force", action="store_true", help="ignore the window and duplicate check")
         sp.add_argument("--dry-run", action="store_true", help="print instead of sending")
     sub.add_parser("weekly").add_argument("--dry-run", action="store_true")
+    sub.add_parser("evaluate").add_argument("--dry-run", action="store_true")
+    sub.add_parser("freeze-strategy").add_argument("--note", default="")
     sub.add_parser("export")
     sub.add_parser("test-telegram")
     sub.add_parser("demo").add_argument("--send", action="store_true", help="also send the demo report to Telegram")
@@ -204,6 +227,11 @@ def main(argv: list[str] | None = None) -> None:
         return
     store = Store(cfg.db_path)
     now = now_et()
+    if args.cmd == "freeze-strategy":
+        from .adaptive.versioning import freeze
+
+        print(freeze(cfg.raw, note=args.note))
+        return
     if args.cmd == "export":
         print(export_excel(store, cfg.export_dir))
         return
@@ -213,6 +241,9 @@ def main(argv: list[str] | None = None) -> None:
     notifier = Notifier(cfg, dry_run=getattr(args, "dry_run", False))
     if args.cmd == "weekly":
         cmd_weekly(cfg, store, notifier, now)
+        return
+    if args.cmd == "evaluate":
+        cmd_evaluate(cfg, store, notifier)
         return
 
     mode = args.mode if args.cmd == "scan" else args.cmd
@@ -228,8 +259,7 @@ def main(argv: list[str] | None = None) -> None:
         elif args.cmd == "followup":
             cmd_followup(cfg, md, fund, store, notifier, now)
         elif args.cmd == "outcomes":
-            weekly = now.strftime("%A") == cfg["schedule"].get("weekly_day", "Friday")
-            cmd_outcomes(cfg, md, store, notifier, now, weekly)
+            cmd_outcomes(cfg, md, store, notifier, now)
     except Exception as exc:
         try:
             if notifier.tg:

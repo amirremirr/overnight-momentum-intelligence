@@ -138,6 +138,9 @@ def run_outcomes(cfg: Config, md, store: Store, now: datetime) -> list[str]:
                 "close_to_close_pct": round((float(rth.iloc[-1]["c"]) / entry - 1) * 100, 3),
                 "spread_bps_assumed": r.get("spread_bps") if r.get("spread_bps") is not None else costs["default_spread_bps"],
             }
+            # fixed horizon: one hour into the next session (bar ending 10:30 ET)
+            first_hour = rth[rth["t"] < nxt.open + timedelta(minutes=60)]
+            row["ret_1030_pct"] = round((float(first_hour.iloc[-1]["c"]) / entry - 1) * 100, 3) if not first_hour.empty else None
             for tag, tp in (("05", targets[0]), ("10", targets[-1])):
                 full = simulate(entry, window, tp, stop, phase_of, min_ext_vol)
                 regular = simulate(entry, rth, tp, stop)

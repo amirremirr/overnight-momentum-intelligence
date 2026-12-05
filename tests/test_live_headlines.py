@@ -25,7 +25,7 @@ CASES = [
     ("F", "Ford Motor Co", "Ford Puma Gen-E Receives Top Green NCAP Environmental Rating", "recognition", "verified"),
     ("CVNA", "Carvana Co", "Carvana CFO Mark W. Jenkins Sells Shares", "insider_sale", "verified"),
     ("NEM", "Newmont Corporation", "Newmont Corporation Executive Vice President Peter Toth Sells Shares", "insider_sale", "verified"),
-    ("VRTX", "Vertex Pharmaceuticals Incorporated", "BofA Securities Adjusts Price Target on Vertex Pharmaceuticals to $679 From $667", "pt_raise", "verified"),
+    ("VRTX", "Vertex Pharmaceuticals Incorporated", "BofA Securities Adjusts Price Target on Vertex Pharmaceuticals to $679 From $667", "pt_adjusted", "verified"),  # +1.8%: noise
     ("RKT", "Rocket Companies Inc", "Rocket Companies CMO Jonathan Mildenhall Named to Advertising Hall of Fame", "recognition", "verified"),
     ("RBRK", "Rubrik, Inc.", "Rubrik Launches Blast Radius Investigation for AWS", "product", "verified"),
     ("KR", "Kroger Co", "Analysts Adjust Price Targets for The Kroger Co.", "pt_adjusted", "verified"),
@@ -100,3 +100,18 @@ def test_price_target_direction():
     assert resolve(classify_headline("Firm raises Acme price target"))[0] == "pt_raise"
     assert resolve(classify_headline("Firm upgrades Acme to Buy, raises price target to $90 from $70"))[0] == "analyst_upgrade"
     assert resolve(classify_headline("Firm downgrades Acme to Hold"))[0] == "analyst_downgrade"
+
+
+@pytest.mark.parametrize("headline,summary,expected", [
+    # the real summaries stored by the live run
+    ("Truist Securities Adjusts Dollar General Price Target to $141",
+     'Truist Securities has raised its price target for Dollar General Corporation from $138 to $141 while maintaining a "Hold" rating.',
+     "pt_adjusted"),
+    ("Citigroup Adjusts Price Target on Altria Group to $78 From $72",
+     "Citigroup has updated its price target for Altria Group, increasing it from $72 to $78.", "pt_raise"),
+    ("Guggenheim Adjusts Price Target on Eli Lilly",
+     "Guggenheim has updated its price target for Eli Lilly and Company, raising it to $1,553 from $1,284.", "pt_raise"),
+    ("Firm raises Acme price target, keeps Neutral rating", "", "pt_adjusted"),
+])
+def test_price_target_size_and_rating_context(headline, summary, expected):
+    assert resolve(classify_headline(f"{headline}. {summary}"))[0] == expected

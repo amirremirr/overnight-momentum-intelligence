@@ -129,12 +129,15 @@ def earnings_direction(text: str) -> tuple[str, int, float] | None:
 
 
 # --------------------------------------------------------------------------- analysts
-UPGRADE = re.compile(r"\bupgrade[sd]?\b|\b(raises?|lifts?) .{0,80}?\brating\b|\binitiates? .{0,80}?\b(buy|outperform|overweight|strong buy)\b", _I)
-DOWNGRADE = re.compile(r"\bdowngrade[sd]?\b|\b(cuts?|lowers?) .{0,80}?\brating\b|\binitiates? .{0,80}?\b(sell|underperform|underweight)\b", _I)
+UPGRADE = re.compile(r"\bupgrade[sd]?\b|\b(raises?|lifts?) (its |the )?(rating|recommendation)\b|\binitiates? .{0,80}?\b(buy|outperform|overweight|strong buy)\b", _I)
+DOWNGRADE = re.compile(r"\bdowngrade[sd]?\b|\b(cuts?|lowers?) (its |the )?(rating|recommendation)\b|\binitiates? .{0,80}?\b(sell|underperform|underweight)\b", _I)
 PT = re.compile(r"\b(price targets?|pt|target prices?)\b", _I)
 PT_UP = re.compile(r"\b(raises?|raised|lifts?|boosts?|increases?|ups|hikes?)\b.{0,80}?\b(price targets?|target prices?)\b|\b(price targets?|target prices?)\b.{0,80}?\b(raised|increased|lifted)\b", _I)
 PT_DOWN = re.compile(r"\b(cuts?|lowers?|lowered|reduces?|slash(es|ed)?|trims?)\b.{0,80}?\b(price targets?|target prices?)\b|\b(price targets?|target prices?)\b.{0,80}?\b(cut|lowered|reduced|trimmed)\b", _I)
 PT_FROM_TO = re.compile(r"\bto \$?([\d,]+(?:\.\d+)?)\s*(?:from|vs\.?) \$?([\d,]+(?:\.\d+)?)", _I)
+PT_FROM_TO_REV = re.compile(r"\bfrom \$?([\d,]+(?:\.\d+)?)\s*to \$?([\d,]+(?:\.\d+)?)", _I)
+NEUTRAL_RATING = re.compile(r"\b(maintain\w*|reiterat\w*|keeps?|kept)\b.{0,40}?\b(hold|neutral|equal[- ]weight|market perform|sector perform|in[- ]line|peer perform)\b", _I)
+MIN_PT_MOVE_PCT = 5.0   # smaller price-target changes are treated as noise
 
 
 def analyst_action(text: str) -> tuple[str, int, float] | None:
@@ -144,16 +147,21 @@ def analyst_action(text: str) -> tuple[str, int, float] | None:
         return ("analyst_downgrade", -1, 1.5)
     if not PT.search(text):
         return None
+    neutral_view = bool(NEUTRAL_RATING.search(text))
     m = PT_FROM_TO.search(text)
-    if m:
-        new, old = float(m.group(1).replace(",", "")), float(m.group(2).replace(",", ""))
-        if new > old:
-            return ("pt_raise", 1, 3.0)
-        if new < old:
-            return ("pt_cut", -1, 2.0)
-        return ("pt_adjusted", 0, 2.5)
+    m_rev = None if m else PT_FROM_TO_REV.search(text)
+    if m or m_rev:
+        num = lambda x: float(x.replace(",", ""))  # noqa: E731
+        new, old = (num(m.group(1)), num(m.group(2))) if m else (num(m_rev.group(2)), num(m_rev.group(1)))
+        move = (new / old - 1) * 100 if old else 0.0
+        if abs(move) < MIN_PT_MOVE_PCT:
+            return ("pt_adjusted", 0, 2.5)
+        if move > 0:
+            # A higher target from an analyst who still rates it Hold is not a change of view.
+            return ("pt_adjusted", 0, 2.5) if neutral_view else ("pt_raise", 1, 3.0)
+        return ("pt_cut", -1, 2.0)
     if PT_UP.search(text):
-        return ("pt_raise", 1, 3.0)
+        return ("pt_adjusted", 0, 2.5) if neutral_view else ("pt_raise", 1, 3.0)
     if PT_DOWN.search(text):
         return ("pt_cut", -1, 2.0)
     return ("pt_adjusted", 0, 2.5)

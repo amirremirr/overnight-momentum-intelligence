@@ -16,6 +16,7 @@ class Secrets:
     alpaca_key: str | None = None
     alpaca_secret: str | None = None
     finnhub_key: str | None = None
+    openai_key: str | None = None
     telegram_token: str | None = None
     telegram_chat_id: str | None = None
     smtp_host: str | None = None
@@ -32,6 +33,7 @@ class Secrets:
             alpaca_key=g("ALPACA_API_KEY"),
             alpaca_secret=g("ALPACA_API_SECRET"),
             finnhub_key=g("FINNHUB_API_KEY"),
+            openai_key=g("OPENAI_API_KEY"),
             telegram_token=g("TELEGRAM_BOT_TOKEN"),
             telegram_chat_id=g("TELEGRAM_CHAT_ID"),
             smtp_host=g("SMTP_HOST"),

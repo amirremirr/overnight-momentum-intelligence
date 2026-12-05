@@ -98,6 +98,9 @@ def stock_block(r: dict, idx: int, targets: list[float], stop: float, detail: bo
         if r.get("headline_url"):
             h = f'<a href="{e(r["headline_url"])}">{h}</a>'
         lines.append(f"News{fresh}: {h} ({e(r.get('headline_source') or '')}, {t})")
+    if r.get("llm_impact"):
+        about = "" if r.get("llm_about") == "yes" else f", about company: {r.get('llm_about')}"
+        lines.append(f"AI check: {e(r['llm_impact'])}{e(about)} ({e(r.get('llm_reason') or '')})")
     if cons:
         lines.append(f"Risks: {e('; '.join(cons[:4]))}")
     p = r["price"]

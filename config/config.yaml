@@ -77,6 +77,18 @@ alerts:
   early_scan_enabled: true       # 14:45 ET pass that only messages if something scores high
   early_alert_min_score: 78
 
+llm_check:
+  # Optional second reading of the shortlist's headlines by a small language model
+  # (needs the OPENAI_API_KEY secret). One batched request per scan, results cached
+  # per headline, hard monthly budget. If the key is missing, the budget is used up
+  # or the call fails, the scan simply runs on the rules alone.
+  enabled: true
+  model: gpt-4.1-nano            # cheapest non-reasoning OpenAI model; keep prices below in sync
+  price_input_per_million: 0.10  # USD, used only for the budget counter
+  price_output_per_million: 0.40
+  max_items: 12                  # only the top-scored stocks' headlines are checked
+  monthly_budget_usd: 1.00
+
 notify:
   telegram: true
   email: false                   # needs SMTP_* secrets

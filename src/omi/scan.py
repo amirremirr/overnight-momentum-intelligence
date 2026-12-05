@@ -190,9 +190,20 @@ def correlations(features: dict[str, Features], symbols: list[str], threshold: f
     return out
 
 
-def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "final") -> ScanResult | None:
+def make_checker(cfg: Config, store: Store):
+    lc = cfg.get("llm_check") or {}
+    if not lc.get("enabled") or not cfg.secrets.openai_key:
+        return None
+    from .data.llm import NewsChecker
+
+    return NewsChecker(cfg.secrets.openai_key, lc, store)
+
+
+def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "final", checker="auto") -> ScanResult | None:
     now = to_et(now)
     today = now.date()
+    if checker == "auto":
+        checker = make_checker(cfg, store)
     cal = load_calendar(md, today)
     session = cal.get(today)
     replay = False
@@ -340,11 +351,10 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
 
     # 7. score ----------------------------------------------------------------
     issuer_aliases = {k.upper(): v for k, v in (cfg.get("issuer_aliases") or {}).items()}
-    cards = []
     details = {}
-    for s, f in feats.items():
-        prof = profiles.get(s)
-        c = cat_mod.assess(s, news, fresh_since, prof.name if prof else "", issuer_aliases.get(s))
+
+    def score_one(s: str, c) -> tuple:
+        f, prof = feats[s], profiles.get(s)
         etf = sector_for(prof.industry if prof else "", cfg["sector_etfs"])
         sector_pct = result.market.sector_pcts.get(etf) if etf else None
         mtype = momentum_type(f, c)
@@ -353,8 +363,33 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
         e_soon = upcoming_earnings(s, earnings, nxt.day if nxt else today)
         missing = missing_inputs(f, prof, earnings_known, news_known, (s in live_used) or replay, c.relevance)
         card = build_scorecard(f, mtype, code, c, result.market, etf, e_risk, e_soon, result.macro_events, cfg.raw, missing)
-        cards.append((s, card, mtype))
         details[s] = (f, prof, c, etf, sector_pct, mtype, code)
+        return card, mtype, e_risk, e_soon
+
+    scored = {}
+    for s in feats:
+        prof = profiles.get(s)
+        c = cat_mod.assess(s, news, fresh_since, prof.name if prof else "", issuer_aliases.get(s))
+        scored[s] = score_one(s, c)
+
+    # Optional language-model check: only the headlines of the top-scored stocks.
+    if checker is not None:
+        top = sorted(scored, key=lambda s: -scored[s][0].overall)
+        items = [
+            {"symbol": s, "company": (profiles[s].name if profiles.get(s) else ""),
+             "headline": details[s][2].headline, "summary": details[s][2].summary}
+            for s in top if details[s][2].headline
+        ][: checker.max_items]
+        verdicts = checker.check(items)
+        for s, v in verdicts.items():
+            c = cat_mod.apply_llm(details[s][2], v.about_company, v.impact, v.event, v.reason)
+            scored[s] = score_one(s, c)
+        if items and not verdicts:
+            result.notes.append("AI news check unavailable this run; rules only.")
+
+    cards = []
+    for s, (card, mtype, e_risk, e_soon) in scored.items():
+        cards.append((s, card, mtype))
         if e_soon and not e_risk:
             result.earnings_watch.append(f"{s} {e_soon}")
     assign_verdicts(cards, cfg.raw)
@@ -380,6 +415,8 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
             "headline_source": c.source, "headline_url": c.url,
             "headline_time": c.published.isoformat() if c.published else None,
             "headline_summary": (c.summary or "")[:400], "news_relevance": c.relevance,
+            "llm_about": c.llm_about or None, "llm_impact": c.llm_impact or None,
+            "llm_event": c.llm_event or None, "llm_reason": c.llm_reason or None,
             "news_unverified": c.n_unverified + c.n_foreign,
             "spread_source": f.spread_source, "confidence": card.confidence, "missing": card.missing,
             "pros": card.pros, "cons": card.cons, "vetoes": card.vetoes,

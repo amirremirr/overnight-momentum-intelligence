@@ -197,9 +197,9 @@ RULES: list[tuple[str, int, float, re.Pattern]] = [
     ("sector_move", 0, 2.5, re.compile(r"\b(shares (rise|jump|rally|gain|climb|surge|soar)|stocks? (rise|jump|rally|gain|climb|surge|soar)|sector|peers)\b", _I)),
 ]
 
-NEGATIVE = {"dilution", "earnings_miss", "guidance_cut", "regulatory_negative", "analyst_downgrade"}
-CAUTION = {"earnings_mixed", "mixed", "acquisition_target", "speculative"}
-NON_CATALYST = {"recognition", "insider_sale", "pt_adjusted", "other_news", "sector_move", "unverified", "none"}
+NEGATIVE = {"dilution", "earnings_miss", "guidance_cut", "regulatory_negative", "analyst_downgrade", "ai_negative"}
+CAUTION = {"earnings_mixed", "mixed", "acquisition_target", "speculative", "disputed"}
+NON_CATALYST = {"recognition", "insider_sale", "pt_adjusted", "other_news", "sector_move", "unverified", "none", "ai_neutral"}
 
 
 @dataclass
@@ -216,9 +216,15 @@ class CatalystAssessment:
     flags: list[str] = field(default_factory=list)   # fresh negative / caution categories from verified items
     n_fresh: int = 0
     n_recent: int = 0
-    relevance: str = "none"          # relevance of the chosen item: verified | unverified | none
+    relevance: str = "none"          # verified | unverified | rejected (AI: other company) | ai_verified | none
     n_unverified: int = 0            # items dropped as not about this issuer
     n_foreign: int = 0
+    flag_sources: dict = field(default_factory=dict)   # flag -> headline that raised it
+    guess: tuple = ()                # rule reading of an unverified item: (category, polarity, strength, fresh)
+    llm_about: str = ""
+    llm_impact: str = ""
+    llm_event: str = ""
+    llm_reason: str = ""
 
 
 def classify_headline(text: str) -> list[tuple[str, int, float]]:
@@ -308,6 +314,7 @@ def assess(
         cat, pol, strength = resolve(classify_headline(text))
         if is_fresh and (cat in NEGATIVE or cat in CAUTION) and not roundup and cat not in out.flags:
             out.flags.append(cat)
+            out.flag_sources[cat] = n.headline
         relevance_rank = strength if pol > 0 else (5 - strength if pol < 0 or cat in CAUTION else strength)
         if cat in NON_CATALYST:
             relevance_rank = min(relevance_rank, 2.0)
@@ -321,7 +328,49 @@ def assess(
     # Nothing fresh and verified, but fresh items exist that may be about another company.
     if best_unverified is not None and not (out.fresh and out.relevance == "verified"):
         n = best_unverified
+        g = resolve(classify_headline(f"{n.headline}. {n.summary}"))
+        out.guess = (g[0], g[1], g[2], True)
         out.category, out.polarity, out.strength, out.fresh = "unverified", 0, 2.0, False
         out.relevance = "unverified"
         out.headline, out.source, out.url, out.published, out.summary = n.headline, n.source, n.url, n.created_at, n.summary
     return out
+
+
+def apply_llm(c: CatalystAssessment, about: str, impact: str, event: str, reason: str) -> CatalystAssessment:
+    """Reconcile the model's reading of the chosen headline with the rules.
+
+    The model can veto relevance, downgrade or dispute a rule reading, and turn
+    an unexplained item into a modest positive (strength 3, below a rule-confirmed
+    catalyst). It can never create a catalyst out of no headline.
+    """
+    c.llm_about, c.llm_impact, c.llm_event, c.llm_reason = about, impact, event, reason
+    if not c.headline:
+        return c
+    if about == "no":
+        for flag, src in list(c.flag_sources.items()):
+            if src == c.headline and flag in c.flags:
+                c.flags.remove(flag)
+        c.category, c.polarity, c.strength, c.fresh, c.relevance = "unverified", 0, 2.0, False, "rejected"
+        return c
+    if c.relevance == "unverified":
+        if about != "yes" or not c.guess:
+            return c
+        c.category, c.polarity, c.strength, c.fresh = c.guess
+        c.relevance = "ai_verified"
+        if c.category in NEGATIVE | CAUTION and c.category not in c.flags:
+            c.flags.append(c.category)
+            c.flag_sources[c.category] = c.headline
+    if impact == "negative" and c.polarity >= 0:
+        c.category, c.polarity, c.strength = "ai_negative", -1, 1.5
+        if c.fresh and "ai_negative" not in c.flags:
+            c.flags.append("ai_negative")
+            c.flag_sources["ai_negative"] = c.headline
+    elif impact == "positive" and c.polarity < 0:
+        c.category, c.polarity, c.strength = "disputed", 0, 2.0
+    elif impact == "mixed" and c.polarity > 0:
+        c.category, c.polarity, c.strength = "mixed", 0, 2.0
+    elif impact == "neutral" and c.polarity > 0:
+        c.category, c.polarity, c.strength = "ai_neutral", 0, 2.5
+    elif impact == "positive" and c.polarity == 0 and (c.category in NON_CATALYST or c.category == "earnings_unclear"):
+        c.category, c.polarity, c.strength = "ai_positive", 1, 3.0
+    return c

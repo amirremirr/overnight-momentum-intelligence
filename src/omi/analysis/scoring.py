@@ -141,6 +141,9 @@ def score_catalyst(c: CatalystAssessment) -> tuple[float, list, list]:
     if c.category == "acquisition_target" and c.fresh:
         cons.append("acquisition target: price likely pinned to the deal price")
         return 1.5, pros, cons
+    if c.relevance == "rejected":
+        cons.append(f"AI check: headline is not about this company ({c.llm_reason})" if c.llm_reason else "AI check: headline is about another company")
+        return 2.0, pros, cons
     if c.relevance == "unverified":
         cons.append("news found, but not confirmed to be about this company")
         return 2.0, pros, cons
@@ -152,13 +155,24 @@ def score_catalyst(c: CatalystAssessment) -> tuple[float, list, list]:
         return 2.0, pros, cons
     label = c.category.replace("_", " ")
     if c.polarity < 0:
-        cons.append(f"fresh negative news ({label})")
+        detail = f": {c.llm_reason}" if c.category == "ai_negative" and c.llm_reason else ""
+        cons.append(f"fresh negative news ({label}{detail})")
         return 1.5, pros, cons
     if c.category in ("earnings_mixed", "mixed"):
         cons.append("fresh news is mixed (positive and negative in the same release)")
         return 2.5, pros, cons
     if c.category == "earnings_unclear":
         cons.append("results or guidance released, direction not clear from the headline: read it")
+        return 2.5, pros, cons
+    if c.category == "ai_positive":
+        pros.append(f"AI read as positive: {c.llm_reason}" if c.llm_reason else "AI read as positive")
+        cons.append("rules found no clear catalyst; positive reading rests on the AI check only")
+        return 3.0, pros, cons
+    if c.category == "disputed":
+        cons.append(f"rules read this as negative, the AI check as positive ({c.llm_reason}): read it")
+        return 2.0, pros, cons
+    if c.category == "ai_neutral":
+        cons.append(f"AI check: no clear price effect ({c.llm_reason})" if c.llm_reason else "AI check: no clear price effect")
         return 2.5, pros, cons
     if c.category == "pt_cut":
         cons.append("analyst price-target cut")

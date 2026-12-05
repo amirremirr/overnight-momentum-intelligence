@@ -64,6 +64,10 @@ CREATE TABLE IF NOT EXISTS candidates (
     headline_url TEXT,
     headline_time TEXT,
     headline_summary TEXT,
+    llm_about TEXT,
+    llm_impact TEXT,
+    llm_event TEXT,
+    llm_reason TEXT,
     news_relevance TEXT,
     news_unverified INTEGER,
     spread_source TEXT,
@@ -122,6 +126,18 @@ CREATE TABLE IF NOT EXISTS followups (
     status TEXT,
     note TEXT,
     PRIMARY KEY (run_date, symbol)
+);
+CREATE TABLE IF NOT EXISTS llm_cache (
+    key TEXT PRIMARY KEY,
+    result TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS llm_usage (
+    ts TEXT NOT NULL,
+    model TEXT,
+    prompt_tokens INTEGER,
+    completion_tokens INTEGER,
+    cost_usd REAL
 );
 CREATE TABLE IF NOT EXISTS profiles (
     symbol TEXT PRIMARY KEY,
@@ -302,6 +318,32 @@ class Store:
                 "INSERT OR REPLACE INTO profiles(symbol, name, market_cap_musd, industry, exchange, fetched_at) VALUES (?,?,?,?,?,?)",
                 (p.symbol, p.name, p.market_cap_musd, p.industry, p.exchange, _utcnow().isoformat(timespec="seconds")),
             )
+
+    # ---------------------------------------------------------------- language-model check
+    def get_llm_cache(self, key: str) -> dict | None:
+        with self.conn() as c:
+            row = c.execute("SELECT result FROM llm_cache WHERE key=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def put_llm_cache(self, key: str, result: dict) -> None:
+        with self.conn() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO llm_cache(key, result, created_at) VALUES (?,?,?)",
+                (key, json.dumps(result), _utcnow().isoformat(timespec="seconds")),
+            )
+
+    def log_llm_usage(self, model: str, prompt_tokens: int, completion_tokens: int, cost: float) -> None:
+        with self.conn() as c:
+            c.execute(
+                "INSERT INTO llm_usage(ts, model, prompt_tokens, completion_tokens, cost_usd) VALUES (?,?,?,?,?)",
+                (_utcnow().isoformat(timespec="seconds"), model, prompt_tokens, completion_tokens, cost),
+            )
+
+    def llm_spend_this_month(self) -> float:
+        month = _utcnow().strftime("%Y-%m")
+        with self.conn() as c:
+            row = c.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM llm_usage WHERE substr(ts, 1, 7)=?", (month,)).fetchone()
+        return float(row[0] or 0)
 
     # ---------------------------------------------------------------- export helpers
     def table(self, name: str) -> pd.DataFrame:

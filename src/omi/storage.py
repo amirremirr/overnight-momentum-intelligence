@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS candidates (
     llm_impact TEXT,
     llm_event TEXT,
     llm_reason TEXT,
+    llm_materiality TEXT,
     news_relevance TEXT,
     news_unverified INTEGER,
     spread_source TEXT,

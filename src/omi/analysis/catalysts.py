@@ -225,6 +225,9 @@ class CatalystAssessment:
     llm_impact: str = ""
     llm_event: str = ""
     llm_reason: str = ""
+    llm_materiality: str = ""
+    fresh_items: list = field(default_factory=list)   # fresh, issuer-plausible items (newest first) for the AI check
+    ai_notes: list = field(default_factory=list)      # what the AI check found in the other fresh headlines
 
 
 def classify_headline(text: str) -> list[tuple[str, int, float]]:
@@ -303,12 +306,14 @@ def assess(
         if rel == "foreign":
             out.n_foreign += 1
             continue
+        roundup = len(n.symbols or []) > 3
+        if is_fresh and not roundup:
+            out.fresh_items.append(n)
         if rel == "unverified":
             out.n_unverified += 1
             if is_fresh and best_unverified is None:
                 best_unverified = n
             continue
-        roundup = len(n.symbols or []) > 3
         if is_fresh:
             out.n_fresh += 1
         cat, pol, strength = resolve(classify_headline(text))
@@ -336,7 +341,23 @@ def assess(
     return out
 
 
-def apply_llm(c: CatalystAssessment, about: str, impact: str, event: str, reason: str) -> CatalystAssessment:
+def apply_llm_secondary(c: CatalystAssessment, headline: str, about: str, impact: str, reason: str, materiality: str = "") -> CatalystAssessment:
+    """Another fresh headline about the same stock. It can only add caution: a
+    material negative item flags the stock (capping a positive catalyst); a
+    positive one is noted but never raises the score."""
+    if about != "yes" or headline == c.headline:
+        return c
+    if impact == "negative" and materiality != "low":
+        if "ai_negative" not in c.flags:
+            c.flags.append("ai_negative")
+            c.flag_sources["ai_negative"] = headline
+        c.ai_notes.append(f"other fresh news is negative: {reason or headline[:80]}")
+    elif impact == "mixed" and materiality == "high":
+        c.ai_notes.append(f"other fresh news is mixed: {reason or headline[:80]}")
+    return c
+
+
+def apply_llm(c: CatalystAssessment, about: str, impact: str, event: str, reason: str, materiality: str = "") -> CatalystAssessment:
     """Reconcile the model's reading of the chosen headline with the rules.
 
     The model can veto relevance, downgrade or dispute a rule reading, and turn
@@ -344,6 +365,7 @@ def apply_llm(c: CatalystAssessment, about: str, impact: str, event: str, reason
     catalyst). It can never create a catalyst out of no headline.
     """
     c.llm_about, c.llm_impact, c.llm_event, c.llm_reason = about, impact, event, reason
+    c.llm_materiality = materiality
     if not c.headline:
         return c
     if about == "no":
@@ -373,4 +395,7 @@ def apply_llm(c: CatalystAssessment, about: str, impact: str, event: str, reason
         c.category, c.polarity, c.strength = "ai_neutral", 0, 2.5
     elif impact == "positive" and c.polarity == 0 and (c.category in NON_CATALYST or c.category == "earnings_unclear"):
         c.category, c.polarity, c.strength = "ai_positive", 1, 3.0
+    if materiality == "low" and c.polarity > 0 and c.strength > 3.0:
+        c.strength = 3.0   # positive but small news: never a top catalyst
+        c.ai_notes.append("AI: positive but low materiality")
     return c

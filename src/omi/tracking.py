@@ -193,6 +193,7 @@ class FollowupItem:
     status: str
     news: str = ""
     earnings_today: bool = False
+    ai_note: str = ""
 
 
 @dataclass
@@ -220,7 +221,7 @@ def classify_gap(gap: float | None, targets: list[float], stop: float) -> str:
     return f"Below -{stop}% level"
 
 
-def run_followup(cfg: Config, md, fund, store: Store, now: datetime) -> FollowupResult | None:
+def run_followup(cfg: Config, md, fund, store: Store, now: datetime, checker="auto") -> FollowupResult | None:
     now = to_et(now)
     today = now.date()
     cal = load_calendar(md, today)
@@ -262,12 +263,33 @@ def run_followup(cfg: Config, md, fund, store: Store, now: datetime) -> Followup
     earnings = (fund.earnings(today, today) or []) if (fund is not None and syms) else []
     earn_today = {e.symbol for e in earnings if e.date == today.isoformat()}
     aliases = {k.upper(): v for k, v in (cfg.get("issuer_aliases") or {}).items()}
+    if checker == "auto":
+        from .scan import make_checker
+
+        checker = make_checker(cfg, store)
+    assessments = {}
+    for r in rows:
+        s = r["symbol"]
+        prof = store.get_profile(s, max_age_days=3650)
+        assessments[s] = (cat_mod.assess(s, news, sess.close, prof.name if prof else "", aliases.get(s)), prof)
+    ai: dict[str, list] = {}
+    if checker is not None and assessments:
+        per_stock, _ = checker.limits()
+        items = []
+        for s, (a, prof) in assessments.items():
+            for i, n in enumerate(a.fresh_items[:per_stock]):
+                items.append({"id": f"{s}|{i}", "symbol": s, "company": prof.name if prof else "",
+                              "headline": n.headline, "summary": n.summary})
+        verdicts = checker.check(items)
+        for it in items:
+            v = verdicts.get(it["id"])
+            if v and v.about_company == "yes":
+                ai.setdefault(it["symbol"], []).append((it["headline"], v))
     for r in rows:
         s = r["symbol"]
         c, gap, ptime = gap_of(s)
         lv = live.get(s)
-        prof = store.get_profile(s, max_age_days=3650)
-        a = cat_mod.assess(s, news, sess.close, prof.name if prof else "", aliases.get(s))
+        a, prof = assessments[s]
         news_line = ""
         if a.fresh and a.headline:
             news_line = f"{a.headline} ({a.source}, {to_et(a.published).strftime('%H:%M ET')})"
@@ -279,6 +301,11 @@ def run_followup(cfg: Config, md, fund, store: Store, now: datetime) -> Followup
         )
         if "dilution" in a.flags:
             item.status += "; new dilution headline"
+        for headline, v in ai.get(s, []):
+            if v.impact == "negative" and v.materiality != "low":
+                item.status += f"; AI: negative overnight news ({v.reason})"
+            elif v.impact in ("positive", "mixed") and v.materiality == "high":
+                item.ai_note = f"AI: {v.impact} overnight news ({v.reason})"
         res.items.append(item)
         store.save_followup({
             "run_date": run_date, "symbol": s, "checked_at": now.isoformat(),

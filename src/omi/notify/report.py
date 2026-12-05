@@ -100,7 +100,8 @@ def stock_block(r: dict, idx: int, targets: list[float], stop: float, detail: bo
         lines.append(f"News{fresh}: {h} ({e(r.get('headline_source') or '')}, {t})")
     if r.get("llm_impact"):
         about = "" if r.get("llm_about") == "yes" else f", about company: {r.get('llm_about')}"
-        lines.append(f"AI check: {e(r['llm_impact'])}{e(about)} ({e(r.get('llm_reason') or '')})")
+        size = f", {r['llm_materiality']} materiality" if r.get("llm_materiality") else ""
+        lines.append(f"AI check: {e(r['llm_impact'])}{e(size)}{e(about)} ({e(r.get('llm_reason') or '')})")
     if cons:
         lines.append(f"Risks: {e('; '.join(cons[:4]))}")
     p = r["price"]
@@ -184,6 +185,8 @@ def followup_report(fr: FollowupResult, cfg: dict) -> str:
             out.append("    earnings today")
         if it.news:
             out.append(f"    new: {e(it.news[:180])}")
+        if it.ai_note:
+            out.append(f"    {e(it.ai_note)}")
     if fr.previous_outcomes:
         out.append("")
         out.append(f"<b>Result of the {fr.previous_run_date} picks (next session)</b>")

@@ -85,11 +85,15 @@ llm_check:
   enabled: true
   model: gpt-5.6-luna            # OpenAI's low-cost tier (gpt-4.1-nano was retired Oct 23, 2026)
   fallback_models: [gpt-5.4-nano]   # tried if the main model is unavailable to the key
-  reasoning_effort: none         # Luna accepts none/low/medium/...; "none" keeps output short and cheap
+  reasoning_effort: low          # Luna accepts none/low/medium/...; "low" = brief thinking, better calls
   price_input_per_million: 0.20  # USD, used only for the budget counter
   price_output_per_million: 1.20
-  max_items: 12                  # only the top-scored stocks' headlines are checked
-  monthly_budget_usd: 1.00
+  headlines_per_stock: 3         # the chosen headline + up to 2 other fresh ones
+  max_headlines_per_run: 90      # all scored stocks on a normal day
+  batch_size: 30                 # headlines per request
+  monthly_budget_usd: 1.00       # hard stop
+  degrade_at_budget_share: 0.8   # above 80% of the budget: 1 headline for the top 12 stocks only
+  # Expected cost: ~$0.005-0.015 per scan (cached headlines are free) = roughly $0.30-0.60/month.
 
 notify:
   telegram: true

@@ -29,6 +29,8 @@ SYSTEM = (
     "impact: likely effect of THIS item on that company's share price: positive, negative, mixed, or "
     "neutral (awards, honours, routine filings, insider sales, price-target tweaks with an unchanged "
     "rating, anything without a clear effect).\n"
+    "materiality: how large the news is for this company: high (results, guidance, rating change, "
+    "major contract, approval, M&A, offering, major legal or customer loss), medium, or low.\n"
     "reason: at most 12 words."
 )
 
@@ -44,9 +46,10 @@ SCHEMA = {
                     "about_company": {"type": "string", "enum": ["yes", "no", "unclear"]},
                     "impact": {"type": "string", "enum": ["positive", "negative", "mixed", "neutral"]},
                     "event": {"type": "string", "enum": EVENTS},
+                    "materiality": {"type": "string", "enum": ["low", "medium", "high"]},
                     "reason": {"type": "string"},
                 },
-                "required": ["id", "about_company", "impact", "event", "reason"],
+                "required": ["id", "about_company", "impact", "event", "materiality", "reason"],
                 "additionalProperties": False,
             },
         }
@@ -62,6 +65,7 @@ class LlmVerdict:
     impact: str
     event: str
     reason: str
+    materiality: str = ""
 
 
 def cache_key(model: str, symbol: str, headline: str, summary: str) -> str:
@@ -74,7 +78,10 @@ class NewsChecker:
         self.model = cfg.get("model", "gpt-5.6-luna")
         self.fallback_models = list(cfg.get("fallback_models") or [])
         self.reasoning_effort = cfg.get("reasoning_effort", "none")
-        self.max_items = int(cfg.get("max_items", 12))
+        self.max_items = int(cfg.get("max_headlines_per_run", cfg.get("max_items", 90)))
+        self.per_stock = int(cfg.get("headlines_per_stock", 3))
+        self.batch_size = int(cfg.get("batch_size", 30))
+        self.degrade_at = float(cfg.get("degrade_at_budget_share", 0.8))
         self.budget = float(cfg.get("monthly_budget_usd", 1.0))
         self.price_in = float(cfg.get("price_input_per_million", 0.20))
         self.price_out = float(cfg.get("price_output_per_million", 1.20))
@@ -128,50 +135,65 @@ class NewsChecker:
                 break   # key, quota or outage problem: another model will not help
         raise RuntimeError(self.last_error or "LLM request failed")
 
+    @property
+    def degraded(self) -> bool:
+        """Near the monthly budget: check only the chosen headline of the top stocks."""
+        return self.store.llm_spend_this_month() >= self.degrade_at * self.budget
+
+    def limits(self) -> tuple[int, int]:
+        """(headlines per stock, headlines per run) given the budget state."""
+        return (1, 12) if self.degraded else (self.per_stock, self.max_items)
+
     def check(self, items: list[dict]) -> dict[str, LlmVerdict]:
-        """items: [{symbol, company, headline, summary}] -> {symbol: verdict}. Never raises."""
+        """items: [{id, symbol, company, headline, summary}] -> {id: verdict}. Never raises."""
         out: dict[str, LlmVerdict] = {}
         todo = []
         for it in items[: self.max_items]:
+            it.setdefault("id", it["symbol"])
             k = cache_key(self.model, it["symbol"], it["headline"], it.get("summary", ""))
             hit = self.store.get_llm_cache(k)
             if hit:
-                out[it["symbol"]] = LlmVerdict(**hit)
+                out[it["id"]] = LlmVerdict(**hit)
             else:
                 todo.append((k, it))
+        cached = len(out)
         if not todo:
             return out
         spent = self.store.llm_spend_this_month()
         if spent >= self.budget:
             log.warning("LLM monthly budget reached ($%.4f of $%.2f); skipping check", spent, self.budget)
             return out
-        payload = [
-            {"id": it["symbol"], "ticker": it["symbol"], "company": it.get("company") or it["symbol"],
-             "headline": it["headline"][:200], "summary": (it.get("summary") or "")[:350]}
-            for _, it in todo
-        ]
-        messages = [
-            {"role": "system", "content": SYSTEM},
-            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-        ]
-        try:
-            data, used = self._post(messages, len(todo))
-            usage = data.get("usage", {}) or {}
-            cost = (usage.get("prompt_tokens", 0) * self.price_in + usage.get("completion_tokens", 0) * self.price_out) / 1e6
-            self.store.log_llm_usage(used, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0), cost)
-            content = data["choices"][0]["message"].get("content") or ""
-            results = json.loads(content).get("results", [])
-        except Exception as exc:  # noqa: BLE001
-            log.warning("LLM news check failed, continuing with rules only: %s", exc)
-            return out
-        by_id = {r.get("id"): r for r in results}
-        for k, it in todo:
-            r = by_id.get(it["symbol"])
-            if not r:
-                continue
-            v = LlmVerdict(r["about_company"], r["impact"], r["event"], r["reason"][:120])
-            self.store.put_llm_cache(k, v.__dict__)
-            out[it["symbol"]] = v
-        log.info("LLM news check (%s): %d sent, %d answered in total, cost $%.5f, tokens %s/%s",
-                 used, len(todo), len(out), cost, usage.get("prompt_tokens"), usage.get("completion_tokens"))
+        total_cost, total_in, total_out, used = 0.0, 0, 0, self.model
+        for i in range(0, len(todo), self.batch_size):
+            chunk = todo[i : i + self.batch_size]
+            payload = [
+                {"id": it["id"], "ticker": it["symbol"], "company": it.get("company") or it["symbol"],
+                 "headline": it["headline"][:200], "summary": (it.get("summary") or "")[:350]}
+                for _, it in chunk
+            ]
+            messages = [
+                {"role": "system", "content": SYSTEM},
+                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+            ]
+            try:
+                data, used = self._post(messages, len(chunk))
+                usage = data.get("usage", {}) or {}
+                p_in, p_out = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
+                cost = (p_in * self.price_in + p_out * self.price_out) / 1e6
+                self.store.log_llm_usage(used, p_in, p_out, cost)
+                total_cost, total_in, total_out = total_cost + cost, total_in + p_in, total_out + p_out
+                results = json.loads(data["choices"][0]["message"].get("content") or "{}").get("results", [])
+            except Exception as exc:  # noqa: BLE001
+                log.warning("LLM news check failed, continuing with rules only: %s", exc)
+                break
+            by_id = {r.get("id"): r for r in results}
+            for k, it in chunk:
+                r = by_id.get(it["id"])
+                if not r:
+                    continue
+                v = LlmVerdict(r["about_company"], r["impact"], r["event"], r["reason"][:120], r.get("materiality", ""))
+                self.store.put_llm_cache(k, v.__dict__)
+                out[it["id"]] = v
+        log.info("LLM news check (%s): %d sent, %d cached, %d answered, cost $%.5f, tokens %d/%d",
+                 used, len(todo), cached, len(out), total_cost, total_in, total_out)
         return out

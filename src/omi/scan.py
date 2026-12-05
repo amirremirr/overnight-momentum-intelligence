@@ -372,20 +372,37 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
         c = cat_mod.assess(s, news, fresh_since, prof.name if prof else "", issuer_aliases.get(s))
         scored[s] = score_one(s, c)
 
-    # Optional language-model check: only the headlines of the top-scored stocks.
+    # Optional language-model check, best-scored stocks first: the chosen headline
+    # plus up to N-1 other fresh headlines per stock (fewer near the monthly budget).
     if checker is not None:
-        top = sorted(scored, key=lambda s: -scored[s][0].overall)
-        items = [
-            {"symbol": s, "company": (profiles[s].name if profiles.get(s) else ""),
-             "headline": details[s][2].headline, "summary": details[s][2].summary}
-            for s in top if details[s][2].headline
-        ][: checker.max_items]
+        per_stock, cap = checker.limits()
+        items, by_stock = [], {}
+        for s in sorted(scored, key=lambda s: -scored[s][0].overall):
+            c = details[s][2]
+            heads = ([c] if c.headline else []) + [n for n in c.fresh_items if n.headline != c.headline]
+            company = profiles[s].name if profiles.get(s) else ""
+            for i, h in enumerate(heads[:per_stock]):
+                item = {"id": f"{s}|{i}", "symbol": s, "company": company, "headline": h.headline, "summary": h.summary}
+                items.append(item)
+                by_stock.setdefault(s, []).append(item)
+        items = items[:cap]
         verdicts = checker.check(items)
-        for s, v in verdicts.items():
-            c = cat_mod.apply_llm(details[s][2], v.about_company, v.impact, v.event, v.reason)
-            scored[s] = score_one(s, c)
+        for s, its in by_stock.items():
+            c = details[s][2]
+            for it in its:
+                v = verdicts.get(it["id"])
+                if v is None:
+                    continue
+                if it["id"].endswith("|0") and it["headline"] == c.headline:
+                    c = cat_mod.apply_llm(c, v.about_company, v.impact, v.event, v.reason, v.materiality)
+                else:
+                    c = cat_mod.apply_llm_secondary(c, it["headline"], v.about_company, v.impact, v.reason, v.materiality)
+            if any(it["id"] in verdicts for it in its):
+                scored[s] = score_one(s, c)
         if items and not verdicts:
             result.notes.append("AI news check unavailable this run; rules only.")
+        elif checker.degraded:
+            result.notes.append("AI news check in budget-saving mode (near the monthly cap).")
 
     cards = []
     for s, (card, mtype, e_risk, e_soon) in scored.items():
@@ -417,6 +434,7 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
             "headline_summary": (c.summary or "")[:400], "news_relevance": c.relevance,
             "llm_about": c.llm_about or None, "llm_impact": c.llm_impact or None,
             "llm_event": c.llm_event or None, "llm_reason": c.llm_reason or None,
+            "llm_materiality": c.llm_materiality or None,
             "news_unverified": c.n_unverified + c.n_foreign,
             "spread_source": f.spread_source, "confidence": card.confidence, "missing": card.missing,
             "pros": card.pros, "cons": card.cons, "vetoes": card.vetoes,

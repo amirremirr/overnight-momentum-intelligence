@@ -190,6 +190,8 @@ def score_catalyst(c: CatalystAssessment) -> tuple[float, list, list]:
     if conflicting and c.polarity > 0:
         pts = min(pts, 2.5)
         cons.append(f"conflicting fresh news ({', '.join(x.replace('_', ' ') for x in conflicting)})")
+    for note in c.ai_notes:
+        cons.append(note)
     if "speculative" in c.flags:
         pts -= 1
         cons.append("social-media / squeeze chatter")
@@ -266,7 +268,7 @@ def score_risk(
     if "dilution" in c.flags:
         pts -= 3.0
         vetoes.append("dilution headline")
-    if any(x in c.flags for x in ("regulatory_negative", "guidance_cut", "earnings_miss", "analyst_downgrade")):
+    if any(x in c.flags for x in ("regulatory_negative", "guidance_cut", "earnings_miss", "analyst_downgrade", "ai_negative")):
         pts -= 1.0
     elif any(x in c.flags for x in ("earnings_mixed", "mixed")):
         pts -= 0.5

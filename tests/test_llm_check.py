@@ -144,20 +144,102 @@ def test_ai_can_confirm_an_unverified_item():
     assert c.relevance == "ai_verified" and c.category == "regulatory_positive" and c.fresh
 
 
+class _Stub:
+    """Checker stand-in: answers by symbol and position, records what was asked."""
+
+    degraded = False
+
+    def __init__(self, answers):
+        self.answers, self.asked = answers, []
+
+    def limits(self):
+        return 3, 90
+
+    def check(self, items):
+        from omi.data.llm import LlmVerdict
+
+        self.asked += items
+        out = {}
+        for it in items:
+            a = self.answers.get(it["id"]) or self.answers.get(it["symbol"])
+            if a:
+                out[it["id"]] = LlmVerdict(*a)
+        return out
+
+
+DAY = datetime(2026, 12, 4, 15, 40, tzinfo=ET)
+
+
 def test_scan_uses_checker(tmp_path):
     from omi.config import load_config
     from omi.data.demo import DemoMarket
-    from omi.data.llm import LlmVerdict
     from omi.scan import run_scan
 
-    class Stub:
-        max_items = 12
-
-        def check(self, items):
-            return {"NVDQ": LlmVerdict("no", "positive", "contract", "story is about a different firm")}
-
-    day = datetime(2026, 12, 4, 15, 40, tzinfo=ET)
-    md = DemoMarket(day.date(), day)
-    res = run_scan(load_config(), md, md, Store(tmp_path / "s.sqlite"), day, "final", checker=Stub())
+    stub = _Stub({"NVDQ": ("no", "positive", "contract", "story is about a different firm", "high")})
+    md = DemoMarket(DAY.date(), DAY)
+    res = run_scan(load_config(), md, md, Store(tmp_path / "s.sqlite"), DAY, "final", checker=stub)
     nvdq = {r["symbol"]: r for r in res.rows}["NVDQ"]
     assert nvdq["llm_about"] == "no" and nvdq["s_catalyst"] == 2.0 and nvdq["news_relevance"] == "rejected"
+    # several headlines per stock were offered, chosen one first
+    asked = [it["id"] for it in stub.asked if it["symbol"] == "BIOQ"]
+    assert asked[:2] == ["BIOQ|0", "BIOQ|1"]
+    assert not [it for it in stub.asked if it["symbol"] == "AVGQ" and it["id"] != "AVGQ|0"]  # roundups excluded
+
+
+def test_other_fresh_negative_headline_caps_positive_catalyst():
+    from omi.analysis.catalysts import apply_llm_secondary
+
+    c = _a("AKAM", "Akamai Technologies Inc", "HSBC Upgrades Akamai Technologies to Buy")
+    assert score_catalyst(c)[0] == 4.0
+    c = apply_llm_secondary(c, "Akamai loses its largest CDN customer", "yes", "negative", "largest customer leaving", "high")
+    score, _, cons = score_catalyst(c)
+    assert score <= 2.5 and any("largest customer leaving" in x for x in cons)
+    # a low-materiality negative or an off-topic one changes nothing
+    c2 = _a("AKAM", "Akamai Technologies Inc", "HSBC Upgrades Akamai Technologies to Buy")
+    apply_llm_secondary(c2, "Akamai office relocation", "yes", "negative", "minor", "low")
+    apply_llm_secondary(c2, "Other firm story", "no", "negative", "other company", "high")
+    assert score_catalyst(c2)[0] == 4.0
+
+
+def test_low_materiality_positive_cannot_be_a_top_catalyst():
+    c = _a("VEEV", "Veeva Systems Inc.", "Veeva Systems Reports Fiscal Q3 Results and Raises Full-Year Guidance")
+    c = apply_llm(c, "yes", "positive", "earnings", "small beat", "low")
+    assert score_catalyst(c)[0] == 3.0
+
+
+def test_budget_saving_mode_and_batching(tmp_path, calls):
+    store = Store(tmp_path / "x.sqlite")
+    ch = NewsChecker("k", {**CFG, "max_headlines_per_run": 90, "batch_size": 30}, store)
+    assert ch.limits() == (3, 90)
+    out = ch.check([{"id": f"S{i}|0", "symbol": f"S{i}", "company": "c", "headline": f"h{i}", "summary": ""} for i in range(65)])
+    assert len(out) == 65 and len(calls) == 3          # 30 + 30 + 5
+    store.log_llm_usage("m", 0, 0, 0.85)               # 85% of the $1 budget
+    assert ch.degraded and ch.limits() == (1, 12)
+
+
+def test_followup_flags_negative_overnight_news(tmp_path):
+    from datetime import time
+
+    from omi.config import load_config
+    from omi.data.demo import DemoMarket
+    from omi.data.models import NewsItem as NI
+    from omi.scan import persist, run_scan
+    from omi.tracking import run_followup
+
+    cfg = load_config()
+    store = Store(tmp_path / "f.sqlite")
+    md = DemoMarket(DAY.date(), DAY)
+    res = run_scan(cfg, md, md, store, DAY, "final", checker=None)
+    persist(store, res)
+    store.finish_run(store.start_run(res.run_date, "final"), "ok")
+    md.now = datetime.combine(datetime(2026, 12, 7).date(), time(9, 10), tzinfo=ET)
+    base_news = md.news
+
+    def news(symbols, start, end):
+        return base_news(symbols, start, end) + [NI("NVDQ faces DOJ probe over export sales", md.now - timedelta(hours=2), ["NVDQ"])]
+
+    md.news = news
+    stub = _Stub({"NVDQ|0": ("yes", "negative", "legal", "federal probe into export sales", "high")})
+    fr = run_followup(cfg, md, md, store, md.now, checker=stub)
+    nvdq = next(i for i in fr.items if i.symbol == "NVDQ")
+    assert "AI: negative overnight news" in nvdq.status

@@ -529,13 +529,13 @@ def persist(store: Store, res: ScanResult, run_id: int | None = None) -> int:
                          strategy_version=res.identity.version if res.identity else None, regime=res.regime)
     for r in res.rows:
         r["run_id"] = run_id
-    store.save_candidates(res.run_date, res.mode, res.rows)
+    store.save_candidates(run_id, res.rows)
     version = res.identity.version if res.identity else None
     store.save_observations(run_id, [
         {**o, "run_date": res.run_date, "mode": res.mode, "strategy_version": version, "regime": res.regime}
         for o in res.observations.values()
     ])
-    store.save_market(res.run_date, res.mode, {
+    store.save_market(run_id, res.run_date, res.mode, {
         "spy": res.market.spy_pct, "qqq": res.market.qqq_pct, "iwm": res.market.iwm_pct,
         "vixy": res.market.vixy_pct, "tlt": res.market.tlt_pct, "sectors": res.market.sector_pcts,
         "tone": res.market.tone, "macro": res.macro_events, "regime": res.regime,

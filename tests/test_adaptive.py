@@ -143,7 +143,7 @@ def _synthetic_store(path, n_days, effect, seed=0):
     for d in days:
         ds = d.date().isoformat()
         store.save_observations(run_ids[ds], [r for r in obs_rows if r["run_date"] == ds])
-        store.save_candidates(ds, "final", [r for r in cand_rows if r["run_date"] == ds])
+        store.save_candidates(run_ids[ds], [r for r in cand_rows if r["run_date"] == ds])
     return store
 
 

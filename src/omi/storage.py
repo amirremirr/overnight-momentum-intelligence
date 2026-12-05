@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS runs (
     n_observations INTEGER
 );
 CREATE TABLE IF NOT EXISTS candidates (
+    run_id INTEGER NOT NULL,
     run_date TEXT NOT NULL,
     mode TEXT NOT NULL,
     symbol TEXT NOT NULL,
@@ -85,9 +86,9 @@ CREATE TABLE IF NOT EXISTS candidates (
     data_through TEXT,
     strategy_version TEXT,
     regime TEXT,
-    run_id INTEGER,
-    PRIMARY KEY (run_date, mode, symbol)
+    PRIMARY KEY (run_id, symbol)
 );
+CREATE INDEX IF NOT EXISTS ix_candidates_date ON candidates(run_date, mode);
 CREATE TABLE IF NOT EXISTS observations (
     run_id INTEGER NOT NULL,
     run_date TEXT NOT NULL,
@@ -153,12 +154,14 @@ CREATE TABLE IF NOT EXISTS evaluations (
     payload TEXT
 );
 CREATE TABLE IF NOT EXISTS market (
+    run_id INTEGER NOT NULL,
     run_date TEXT NOT NULL,
     mode TEXT NOT NULL,
     payload TEXT NOT NULL,
-    PRIMARY KEY (run_date, mode)
+    PRIMARY KEY (run_id)
 );
 CREATE TABLE IF NOT EXISTS outcomes (
+    run_id INTEGER NOT NULL,
     run_date TEXT NOT NULL,
     symbol TEXT NOT NULL,
     verdict TEXT,
@@ -189,17 +192,19 @@ CREATE TABLE IF NOT EXISTS outcomes (
     rth_result_10 TEXT,
     rth_ret_10 REAL,
     ret_1030_pct REAL,
-    PRIMARY KEY (run_date, symbol)
+    PRIMARY KEY (run_id, symbol)
 );
 CREATE TABLE IF NOT EXISTS followups (
-    run_date TEXT NOT NULL,
+    run_id INTEGER NOT NULL,          -- the morning-check run itself
+    scan_run_id INTEGER,              -- the scan run whose picks were checked
+    run_date TEXT NOT NULL,           -- date of that scan
     symbol TEXT NOT NULL,
     checked_at TEXT,
     premarket_price REAL,
     gap_pct REAL,
     status TEXT,
     note TEXT,
-    PRIMARY KEY (run_date, symbol)
+    PRIMARY KEY (run_id, symbol)
 );
 CREATE TABLE IF NOT EXISTS llm_cache (
     key TEXT PRIMARY KEY,
@@ -233,29 +238,50 @@ class Store:
             c.executescript(SCHEMA)
             self._migrate(c)
 
-    @staticmethod
-    def _rekey_old_tables(c: sqlite3.Connection) -> None:
-        """Databases created before run_id existed keyed observations by date. Rebuild
-        those tables keyed by run_id, assigning each old row to the latest successful
-        run of its date (the only run whose observations survived anyway)."""
-        exists = lambda t: c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (t,)).fetchone()  # noqa: E731
-        for table in ("observations", "obs_outcomes"):
+    # How to attach an old, date-keyed row to a run: the latest successful run of
+    # its date (the only run whose rows survived under the old keys). Rows with no
+    # matching run get a unique negative id so nothing collides or is lost.
+    _LATEST = "(SELECT MAX(r.id) FROM runs r WHERE r.run_date = o.run_date AND r.mode = {mode} AND r.status = 'ok')"
+    _REKEY = {
+        "observations": {"run_id": _LATEST.format(mode="o.mode")},
+        "obs_outcomes": {"run_id": _LATEST.format(mode="'final'")},
+        "candidates": {"run_id": _LATEST.format(mode="o.mode")},
+        "outcomes": {"run_id": _LATEST.format(mode="'final'")},
+        "market": {"run_id": _LATEST.format(mode="o.mode")},
+        "followups": {
+            "run_id": "(SELECT MIN(r.id) FROM runs r WHERE r.mode = 'followup' AND r.status = 'ok' AND r.run_date > o.run_date)",
+            "scan_run_id": _LATEST.format(mode="'final'"),
+        },
+    }
+
+    @classmethod
+    def _rekey_old_tables(cls, c: sqlite3.Connection) -> None:
+        """Rebuild tables created before run_id became part of their primary key."""
+        def exists(t: str) -> bool:
+            return c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (t,)).fetchone() is not None
+
+        for table, exprs in cls._REKEY.items():
             if not exists(table):
                 continue
-            cols = [r[1] for r in c.execute(f"PRAGMA table_info({table})")]
-            if "run_id" in cols:
+            info = c.execute(f"PRAGMA table_info({table})").fetchall()
+            pk = [r[1] for r in info if r[5]]
+            if "run_id" in pk:
                 continue
-            mode_expr = "o.mode" if "mode" in cols else "'final'"
+            cols = [r[1] for r in info]
             c.execute(f"ALTER TABLE {table} RENAME TO {table}_old")
             create = SCHEMA[SCHEMA.index(f"CREATE TABLE IF NOT EXISTS {table} ("):]
-            create = create[: create.index(");") + 2]
-            c.execute(create)
+            c.execute(create[: create.index(");") + 2])
             new_cols = [r[1] for r in c.execute(f"PRAGMA table_info({table})")]
-            common = [x for x in cols if x in new_cols]
-            run_expr = (f"COALESCE((SELECT MAX(r.id) FROM runs r WHERE r.run_date = o.run_date AND r.mode = {mode_expr} "
-                        f"AND r.status = 'ok'), -1)")
-            c.execute(f"INSERT INTO {table} ({', '.join(common)}, run_id) "
-                      f"SELECT {', '.join('o.' + x for x in common)}, {run_expr} FROM {table}_old o")
+            fill = {}
+            for col, expr in exprs.items():
+                existing = f"o.{col}, " if col in cols else ""
+                fill[col] = f"COALESCE({existing}{expr}, -o.rowid)" if col == "run_id" else f"COALESCE({existing}{expr})" if existing else expr
+            if "mode" in new_cols and "mode" not in cols:
+                fill["mode"] = "'final'"
+            common = [x for x in cols if x in new_cols and x not in fill]
+            targets = common + list(fill)
+            values = [f"o.{x}" for x in common] + list(fill.values())
+            c.execute(f"INSERT INTO {table} ({', '.join(targets)}) SELECT {', '.join(values)} FROM {table}_old o")
             c.execute(f"DROP TABLE {table}_old")
 
     @staticmethod
@@ -317,26 +343,54 @@ class Store:
         with self.conn() as c:
             c.execute(f"UPDATE runs SET {', '.join(sets)} WHERE id=?", vals)
 
+    # ---------------------------------------------------------------- canonical runs
+    def canonical_run(self, run_date: str, mode: str = "final", table: str = "candidates") -> int | None:
+        """The run that represents a date: the latest run with rows in `table`
+        that did not fail. Earlier runs stay in the database for the audit trail."""
+        with self.conn() as c:
+            row = c.execute(
+                f"""SELECT MAX(t.run_id) FROM {table} t JOIN runs r ON r.id = t.run_id
+                    WHERE t.run_date = ? AND t.mode = ? AND r.status != 'error'""",
+                (run_date, mode),
+            ).fetchone()
+        return row[0] if row and row[0] is not None else None
+
+    CANONICAL_FINAL = """
+        SELECT c.run_date, MAX(c.run_id) AS run_id FROM candidates c
+        JOIN runs r ON r.id = c.run_id AND r.status = 'ok'
+        WHERE c.mode = 'final' GROUP BY c.run_date
+    """
+
     # ---------------------------------------------------------------- candidates
-    def save_candidates(self, run_date: str, mode: str, rows: list[dict]) -> None:
+    def save_candidates(self, run_id: int, rows: list[dict]) -> None:
+        """Candidates of one scan run. Reruns get new run ids; nothing is replaced."""
         if not rows:
             return
-        cols = list(rows[0].keys())
+        cols = sorted({k for r in rows for k in r} | {"run_id"})
         with self.conn() as c:
-            c.execute("DELETE FROM candidates WHERE run_date=? AND mode=?", (run_date, mode))
             c.executemany(
-                f"INSERT INTO candidates({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
-                [[_jsonable(r[k]) for k in cols] for r in rows],
+                f"INSERT OR REPLACE INTO candidates({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                [[_jsonable(run_id if k == "run_id" else r.get(k)) for k in cols] for r in rows],
             )
 
-    def candidates(self, run_date: str, mode: str = "final", verdicts: tuple[str, ...] | None = None) -> list[dict]:
-        q = "SELECT * FROM candidates WHERE run_date=? AND mode=?"
-        args: list[Any] = [run_date, mode]
+    def candidates(self, run_date: str, mode: str = "final", verdicts: tuple[str, ...] | None = None,
+                   run_id: int | None = None) -> list[dict]:
+        if run_id is None:
+            run_id = self.canonical_run(run_date, mode)
+        q = "SELECT * FROM candidates WHERE run_id=?"
+        args: list[Any] = [run_id]
         if verdicts:
             q += f" AND verdict IN ({', '.join('?' * len(verdicts))})"
             args += list(verdicts)
         with self.conn() as c:
             return [dict(r) for r in c.execute(q + " ORDER BY rank", args).fetchall()]
+
+    def candidates_without_outcome(self, run_id: int, verdicts: tuple[str, ...]) -> list[dict]:
+        with self.conn() as c:
+            return [dict(r) for r in c.execute(
+                f"""SELECT c.* FROM candidates c WHERE c.run_id = ? AND c.verdict IN ({', '.join('?' * len(verdicts))})
+                    AND NOT EXISTS (SELECT 1 FROM outcomes o WHERE o.run_id = c.run_id AND o.symbol = c.symbol)
+                    ORDER BY c.rank""", (run_id, *verdicts)).fetchall()]
 
     def last_final_date(self, before: str | None = None) -> str | None:
         q = "SELECT MAX(run_date) FROM runs WHERE mode='final' AND status='ok'"
@@ -348,23 +402,26 @@ class Store:
             row = c.execute(q, args).fetchone()
         return row[0] if row and row[0] else None
 
-    def save_market(self, run_date: str, mode: str, payload: dict) -> None:
+    def save_market(self, run_id: int, run_date: str, mode: str, payload: dict) -> None:
         with self.conn() as c:
             c.execute(
-                "INSERT OR REPLACE INTO market(run_date, mode, payload) VALUES (?,?,?)",
-                (run_date, mode, json.dumps(payload)),
+                "INSERT OR REPLACE INTO market(run_id, run_date, mode, payload) VALUES (?,?,?,?)",
+                (run_id, run_date, mode, json.dumps(payload)),
             )
 
-    # ---------------------------------------------------------------- outcomes
-    def pending_outcome_dates(self) -> list[str]:
+    # ---------------------------------------------------------------- outcomes (scored stocks, intraday simulation)
+    def pending_outcome_runs(self) -> list[tuple[int, str]]:
+        """(run_id, run_date) of successful final scans with a Candidate/Watch/Avoid
+        stock that has no outcome row yet. Completion is per stock and per run."""
         q = """
-        SELECT DISTINCT c.run_date FROM candidates c
-        WHERE c.mode='final' AND c.verdict IN ('Candidate','Watch','Avoid')
-          AND NOT EXISTS (SELECT 1 FROM outcomes o WHERE o.run_date=c.run_date AND o.symbol=c.symbol)
-        ORDER BY c.run_date
+        SELECT DISTINCT c.run_id, c.run_date FROM candidates c
+        JOIN runs r ON r.id = c.run_id AND r.status = 'ok'
+        WHERE c.mode = 'final' AND c.verdict IN ('Candidate','Watch','Avoid')
+          AND NOT EXISTS (SELECT 1 FROM outcomes o WHERE o.run_id = c.run_id AND o.symbol = c.symbol)
+        ORDER BY c.run_date, c.run_id
         """
         with self.conn() as c:
-            return [r[0] for r in c.execute(q).fetchall()]
+            return [(int(r[0]), r[1]) for r in c.execute(q).fetchall()]
 
     def save_outcome(self, row: dict) -> None:
         cols = list(row.keys())
@@ -374,19 +431,24 @@ class Store:
                 [row[k] for k in cols],
             )
 
-    def outcomes(self, since: str | None = None) -> pd.DataFrame:
-        q = "SELECT * FROM outcomes"
-        args: list[Any] = []
+    def outcomes(self, since: str | None = None, all_runs: bool = False) -> pd.DataFrame:
+        """Outcomes of the canonical scan of each date (or of every run with all_runs=True)."""
+        if all_runs:
+            q, args = "SELECT * FROM outcomes o WHERE 1=1", []
+        else:
+            q, args = f"WITH canon AS ({self.CANONICAL_FINAL}) SELECT o.* FROM outcomes o JOIN canon ON canon.run_id = o.run_id WHERE 1=1", []
         if since:
-            q += " WHERE run_date >= ?"
+            q += " AND o.run_date >= ?"
             args.append(since)
         with self.conn() as c:
-            return pd.read_sql_query(q + " ORDER BY run_date, symbol", c, params=args)
+            return pd.read_sql_query(q + " ORDER BY o.run_date, o.symbol", c, params=args)
 
-    def outcomes_for(self, run_date: str) -> list[dict]:
+    def outcomes_for(self, run_date: str, run_id: int | None = None) -> list[dict]:
+        if run_id is None:
+            run_id = self.canonical_run(run_date, "final")
         with self.conn() as c:
             return [dict(r) for r in c.execute(
-                "SELECT * FROM outcomes WHERE run_date=? ORDER BY score DESC", (run_date,)
+                "SELECT * FROM outcomes WHERE run_id=? ORDER BY score DESC", (run_id,)
             ).fetchall()]
 
     def save_followup(self, row: dict) -> None:

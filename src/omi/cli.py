@@ -134,7 +134,7 @@ def cmd_scan(cfg, md, fund, store, notifier, now, mode) -> None:
 
 def cmd_followup(cfg, md, fund, store, notifier, now) -> None:
     run_id = store.start_run(now.date().isoformat(), "followup")
-    fr = run_followup(cfg, md, fund, store, now)
+    fr = run_followup(cfg, md, fund, store, now, run_id=run_id)
     if fr is None:
         store.finish_run(run_id, "skipped", notes="no trading day or no prior scan")
         return

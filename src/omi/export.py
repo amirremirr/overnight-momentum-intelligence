@@ -15,13 +15,13 @@ def export_excel(store: Store, out_dir: Path, run_date: str | None = None) -> Pa
     path = out_dir / "omi_history.xlsx"
     with pd.ExcelWriter(path, engine="openpyxl") as xw:
         if run_date:
-            latest = store.table("candidates")
-            latest = latest[(latest["run_date"] == run_date) & (latest["mode"] == "final")]
-            latest.sort_values("rank").to_excel(xw, sheet_name="latest_scan", index=False)
+            run_id = store.canonical_run(run_date, "final")
+            latest = pd.DataFrame(store.candidates(run_date, "final", run_id=run_id))
+            latest.to_excel(xw, sheet_name="latest_scan", index=False)
         for name in SHEETS:
             df = store.table(name)
             if name == "candidates" and not df.empty:
-                df = df.sort_values(["run_date", "mode", "rank"], ascending=[False, True, True])
+                df = df.sort_values(["run_date", "run_id", "rank"], ascending=[False, False, True])
             df.to_excel(xw, sheet_name=name, index=False)
         for ws in xw.book.worksheets:
             ws.freeze_panes = "B2"

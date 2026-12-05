@@ -96,47 +96,51 @@ def run_outcomes(cfg: Config, md, store: Store, now: datetime) -> list[str]:
     min_ext_vol = cfg["trade_plan"].get("min_extended_bar_volume", 0)
     delay = timedelta(minutes=cfg["data"]["sip_delay_minutes"] if cfg.free_plan else 1)
     done = []
-    for run_date in store.pending_outcome_dates():
+    by_date: dict[str, list[int]] = {}
+    for run_id, run_date in store.pending_outcome_runs():
+        by_date.setdefault(run_date, []).append(run_id)
+    for run_date, run_ids in by_date.items():
         d = date.fromisoformat(run_date)
         sess = cal.get(d)
         nxt = cal.next(d)
         if sess is None or nxt is None or now < nxt.close + delay:
             continue
-        rows = store.candidates(run_date, "final", ("Candidate", "Watch", "Avoid"))
-        syms = [r["symbol"] for r in rows]
+        # Every run of the date is simulated (audit trail); bars are fetched once per date.
+        todo = [(rid, r) for rid in run_ids for r in store.candidates_without_outcome(rid, ("Candidate", "Watch", "Avoid"))]
+        syms = sorted({r["symbol"] for _, r in todo})
         daily = md.bars(syms, "1Day", sess.open - timedelta(days=3), nxt.close, adjustment="raw")
         # Whole holding window: scan-day after-hours, next-day premarket, next regular session.
         intra = md.bars(syms, "5Min", sess.close, nxt.close)
         phase_of = lambda t: bar_phase(t, sess, nxt)  # noqa: E731
         give_up = now >= nxt.close + timedelta(days=int((cfg.get("review") or {}).get("outcome_grace_days", 3)))
 
-        def missing(sym: str, what: str) -> None:
+        def missing(run_id: int, sym: str, what: str) -> None:
             # Retried on later runs; written as a terminal row only after the grace period.
             if give_up:
-                store.save_outcome({"run_date": run_date, "symbol": sym, "verdict": None, "score": None,
+                store.save_outcome({"run_id": run_id, "run_date": run_date, "symbol": sym, "verdict": None, "score": None,
                                     "next_date": nxt.day.isoformat(), "result_05": "missing_data",
                                     "result_10": "missing_data", "phase_05": what})
 
-        for r in rows:
+        for run_id, r in todo:
             s = r["symbol"]
             dd = daily.get(s)
             day_rows = dd[dd["t"].dt.date == d] if dd is not None and not dd.empty else None
             if day_rows is None or day_rows.empty:
-                missing(s, "no scan-day bar")
+                missing(run_id, s, "no scan-day bar")
                 continue
             entry = float(day_rows.iloc[-1]["c"])
             window = intra.get(s, pd.DataFrame())
             if window is None or window.empty:
-                missing(s, "no intraday bars")
+                missing(run_id, s, "no intraday bars")
                 continue
             window = window[(window["t"] >= sess.close) & (window["t"] < nxt.close)].reset_index(drop=True)
             rth = session_bars(window, nxt.open, nxt.close)
             if rth.empty:
-                missing(s, "no next-session bars")
+                missing(run_id, s, "no next-session bars")
                 continue
             ext = window[window["t"] < nxt.open]
             row = {
-                "run_date": run_date, "symbol": s, "verdict": r["verdict"], "score": r["score"],
+                "run_id": run_id, "run_date": run_date, "symbol": s, "verdict": r["verdict"], "score": r["score"],
                 "entry_close": entry, "next_date": nxt.day.isoformat(),
                 "next_open": float(rth.iloc[0]["o"]), "next_high": float(rth["h"].max()),
                 "next_low": float(rth["l"].min()), "next_close": float(rth.iloc[-1]["c"]),
@@ -236,7 +240,8 @@ def classify_gap(gap: float | None, targets: list[float], stop: float) -> str:
     return f"Below -{stop}% level"
 
 
-def run_followup(cfg: Config, md, fund, store: Store, now: datetime, checker="auto") -> FollowupResult | None:
+def run_followup(cfg: Config, md, fund, store: Store, now: datetime, checker="auto",
+                 run_id: int | None = None) -> FollowupResult | None:
     now = to_et(now)
     today = now.date()
     cal = load_calendar(md, today)
@@ -245,8 +250,12 @@ def run_followup(cfg: Config, md, fund, store: Store, now: datetime, checker="au
     run_date = store.last_final_date(before=today.isoformat())
     if run_date is None:
         return None
-    rows = store.candidates(run_date, "final", ("Candidate", "Watch"))
+    scan_run_id = store.canonical_run(run_date, "final")
+    rows = store.candidates(run_date, "final", ("Candidate", "Watch"), run_id=scan_run_id)
     res = FollowupResult(run_date=run_date, today=today.isoformat())
+    if run_id is None:   # tests / ad-hoc use: give this check its own run record
+        run_id = store.start_run(today.isoformat(), "followup")
+        store.finish_run(run_id, "ok")
     prev_run = store.last_final_date(before=run_date)
     if prev_run:
         res.previous_run_date = prev_run
@@ -323,7 +332,7 @@ def run_followup(cfg: Config, md, fund, store: Store, now: datetime, checker="au
                 item.ai_note = f"AI: {v.impact} overnight news ({v.reason})"
         res.items.append(item)
         store.save_followup({
-            "run_date": run_date, "symbol": s, "checked_at": now.isoformat(),
+            "run_id": run_id, "scan_run_id": scan_run_id, "run_date": run_date, "symbol": s, "checked_at": now.isoformat(),
             "premarket_price": item.premarket, "gap_pct": gap, "status": item.status, "note": news_line,
         })
     return res

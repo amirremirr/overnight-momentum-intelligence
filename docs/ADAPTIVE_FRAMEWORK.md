@@ -30,8 +30,9 @@ The calendar triggers a review. It never forces a change.
 
 ## Runs, reruns and completeness
 
-- **Each scan has its own `run_id`.** Observations and their outcomes are keyed by it, so a second scan of the same day is stored alongside the first and never replaces it.
-- **One scan per date counts.** The evaluator uses the latest successful final scan of each date, so reruns are kept but not double-counted.
+- **Every run-level table is keyed by `run_id`:** `observations`, `obs_outcomes`, `candidates`, `outcomes` (the intraday simulation), `market` and `followups`. A second scan of the same day, for example with a different configuration, is stored alongside the first and never replaces it. Each morning check records its own run and the scan run it checked (`scan_run_id`).
+- **Every run is simulated.** Intraday outcomes are computed for every successful final run, sharing the price data fetched for that date, so any two runs can be compared later.
+- **One scan per date counts.** Readers that need "the" result of a day (the evaluator, the morning check, the weekly scorecard, the Excel `latest_scan` sheet) use the latest successful run with data for that date, so reruns are kept but never double-counted. Pass a `run_id` to read any other run.
 - **Outcomes are completed stock by stock.** A run stays pending until every observation has an outcome. If a stock's price data is missing it is retried on later runs. After `review.outcome_grace_days` (3) past the next close it gets a terminal `missing_data` row, which never enters the statistics and is counted in the report's health line.
 
 ## What is recorded (knowable at scan time only)

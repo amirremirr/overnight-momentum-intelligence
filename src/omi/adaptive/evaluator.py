@@ -102,14 +102,15 @@ def load_dataset(store: Store) -> tuple[pd.DataFrame, pd.DataFrame]:
         JOIN obs_outcomes x ON x.run_id = o.run_id AND x.symbol = o.symbol
         WHERE x.status = 'ok' AND x.excess_c2c_pct IS NOT NULL
     """)
+    # Same run on both sides: the scored rows come from the run whose observations are used.
     scored = store.query("""
-        SELECT c.run_date, c.symbol, c.s_price, c.s_volume, c.s_catalyst, c.s_market, c.s_risk, c.s_execution,
+        SELECT c.run_id, c.symbol, c.s_price, c.s_volume, c.s_catalyst, c.s_market, c.s_risk, c.s_execution,
                c.confidence, c.llm_impact, c.news_relevance,
                t.net_05, t.net_10, t.result_05, t.result_10, t.phase_05, t.ret_1030_pct
-        FROM candidates c LEFT JOIN outcomes t ON t.run_date = c.run_date AND t.symbol = c.symbol
+        FROM candidates c LEFT JOIN outcomes t ON t.run_id = c.run_id AND t.symbol = c.symbol
         WHERE c.mode = 'final'
     """)
-    s = universe[universe["stage"] == "scored"].merge(scored, on=["run_date", "symbol"], how="left")
+    s = universe[universe["stage"] == "scored"].merge(scored, on=["run_id", "symbol"], how="left")
     s["catalyst_class"] = s["catalyst"].map(CATALYST_CLASS).fillna(s["catalyst"])
     return universe, s
 

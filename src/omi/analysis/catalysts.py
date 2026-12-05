@@ -170,7 +170,7 @@ RECOGNITION = re.compile(
     _I,
 )
 CONTRACT = re.compile(
-    r"\b(contracts?|purchase orders?|supply (deal|agreement)|partnership|partners with|collaborat\w* with|"
+    r"\b(contracts?|purchase orders?|supply (deal|agreement)|partnership|partners with|collaborat\w* (with|on)|"
     r"strategic (agreement|alliance)|agreement with|selected by|order from|licen[cs]e agreement|deal with)\b"
     r"|\b(wins?|won|awarded|secures?|secured|lands?|landed)\b.{0,80}?\b(contract|order|deal|tender)\b",
     _I,
@@ -204,6 +204,7 @@ class CatalystAssessment:
     source: str = ""
     url: str = ""
     published: datetime | None = None
+    summary: str = ""
     flags: list[str] = field(default_factory=list)   # fresh negative / caution categories from verified items
     n_fresh: int = 0
     n_recent: int = 0
@@ -308,11 +309,11 @@ def assess(
             out.category, out.polarity, out.strength = cat, pol, strength
             out.fresh = is_fresh
             out.relevance = "verified"
-            out.headline, out.source, out.url, out.published = n.headline, n.source, n.url, n.created_at
+            out.headline, out.source, out.url, out.published, out.summary = n.headline, n.source, n.url, n.created_at, n.summary
     # Nothing fresh and verified, but fresh items exist that may be about another company.
     if best_unverified is not None and not (out.fresh and out.relevance == "verified"):
         n = best_unverified
         out.category, out.polarity, out.strength, out.fresh = "unverified", 0, 2.0, False
         out.relevance = "unverified"
-        out.headline, out.source, out.url, out.published = n.headline, n.source, n.url, n.created_at
+        out.headline, out.source, out.url, out.published, out.summary = n.headline, n.source, n.url, n.created_at, n.summary
     return out

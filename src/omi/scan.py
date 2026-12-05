@@ -379,6 +379,8 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
             "catalyst": c.category, "catalyst_fresh": c.fresh, "headline": c.headline,
             "headline_source": c.source, "headline_url": c.url,
             "headline_time": c.published.isoformat() if c.published else None,
+            "headline_summary": (c.summary or "")[:400], "news_relevance": c.relevance,
+            "news_unverified": c.n_unverified + c.n_foreign,
             "spread_source": f.spread_source, "confidence": card.confidence, "missing": card.missing,
             "pros": card.pros, "cons": card.cons, "vetoes": card.vetoes,
             "data_through": f.data_through.isoformat() if f.data_through else None,

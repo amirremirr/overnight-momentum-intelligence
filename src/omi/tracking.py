@@ -261,11 +261,13 @@ def run_followup(cfg: Config, md, fund, store: Store, now: datetime) -> Followup
     news = md.news(syms, sess.close, now) if syms else []
     earnings = (fund.earnings(today, today) or []) if (fund is not None and syms) else []
     earn_today = {e.symbol for e in earnings if e.date == today.isoformat()}
+    aliases = {k.upper(): v for k, v in (cfg.get("issuer_aliases") or {}).items()}
     for r in rows:
         s = r["symbol"]
         c, gap, ptime = gap_of(s)
         lv = live.get(s)
-        a = cat_mod.assess(s, news, sess.close)
+        prof = store.get_profile(s, max_age_days=3650)
+        a = cat_mod.assess(s, news, sess.close, prof.name if prof else "", aliases.get(s))
         news_line = ""
         if a.fresh and a.headline:
             news_line = f"{a.headline} ({a.source}, {to_et(a.published).strftime('%H:%M ET')})"

@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import date
 
 from ..data.models import EarningsEvent, Profile
-from .catalysts import CAUTION, NEGATIVE, CatalystAssessment
+from .catalysts import CAUTION, NEGATIVE, NON_CATALYST, CatalystAssessment
 from .technical import Features
 
 LAYERS = ("price", "volume", "catalyst", "market", "risk", "execution")
@@ -141,6 +141,9 @@ def score_catalyst(c: CatalystAssessment) -> tuple[float, list, list]:
     if c.category == "acquisition_target" and c.fresh:
         cons.append("acquisition target: price likely pinned to the deal price")
         return 1.5, pros, cons
+    if c.relevance == "unverified":
+        cons.append("news found, but not confirmed to be about this company")
+        return 2.0, pros, cons
     if not c.fresh:
         if c.n_recent:
             cons.append("no fresh news since the last close")
@@ -155,8 +158,17 @@ def score_catalyst(c: CatalystAssessment) -> tuple[float, list, list]:
         cons.append("fresh news is mixed (positive and negative in the same release)")
         return 2.5, pros, cons
     if c.category == "earnings_unclear":
-        cons.append("earnings released, direction not clear from the headline: read it")
+        cons.append("results or guidance released, direction not clear from the headline: read it")
         return 2.5, pros, cons
+    if c.category == "pt_cut":
+        cons.append("analyst price-target cut")
+        return 2.0, pros, cons
+    if c.category in NON_CATALYST:
+        # an award, an insider sale, a price-target tweak with no direction: not a reason for the move
+        if c.category == "insider_sale":
+            cons.append("fresh insider share sale")
+        cons.append("no identifiable catalyst")
+        return 2.0, pros, cons
     pts = c.strength
     if c.polarity > 0:
         pros.append(f"fresh catalyst: {label}")

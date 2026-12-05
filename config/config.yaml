@@ -61,7 +61,7 @@ confidence:
   # a "Candidate" verdict; missing ones lower the layer score instead of
   # receiving a neutral 3.
   critical: [earnings_calendar, spread, rvol]
-  important: [gap_history, profile, news, live_price]
+  important: [gap_history, profile, news, live_price, catalyst_verified]
   live_quote_max_age_minutes: 5  # a quote older than this is not "current"
 
 schedule:
@@ -122,3 +122,21 @@ sector_etfs:
   electrical: XLI
 
 market_symbols: [SPY, QQQ, IWM, DIA, VIXY, TLT]
+
+# Extra names a headline may use for an issuer. The company name from Finnhub is
+# always checked; add short forms here. Upper-case entries are matched as tickers
+# or acronyms (case-sensitive), others as words (case-insensitive).
+issuer_aliases:
+  GM: [GM]
+  BMY: [BMS, Bristol Myers]
+  META: [Facebook, Instagram, WhatsApp]
+  GOOGL: [Google, Alphabet]
+  GOOG: [Google, Alphabet]
+  BRK.B: [Berkshire]
+  JNJ: [J&J, Johnson & Johnson]
+  PG: [P&G, Procter & Gamble]
+  HPE: [HPE, Hewlett Packard Enterprise]
+  AMD: [AMD]
+  IBM: [IBM]
+  UNH: [UnitedHealth]
+  LLY: [Lilly]

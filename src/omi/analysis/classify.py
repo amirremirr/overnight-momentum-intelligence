@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from ..data.models import Profile
-from .catalysts import CatalystAssessment
+from .catalysts import NON_CATALYST, CatalystAssessment
 from .technical import Features
 
 MOMENTUM_LABELS = {
@@ -50,7 +50,7 @@ def category(f: Features, profile: Profile | None, cat: CatalystAssessment, sect
     )
     if speculative:
         return "E"
-    if cat.fresh and cat.polarity > 0 and cat.category not in ("other_news", "sector_move", "none"):
+    if cat.fresh and cat.polarity > 0 and cat.category not in NON_CATALYST:
         return "D"
     if sector_pct is not None and sector_pct >= 1.0:
         return "C"

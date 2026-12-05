@@ -77,8 +77,17 @@ def choose_spread(
     return None, "missing"
 
 
-def missing_inputs(f: Features, prof: Profile | None, earnings_known: bool, news_known: bool, live_price_used: bool) -> list[str]:
+def missing_inputs(
+    f: Features,
+    prof: Profile | None,
+    earnings_known: bool,
+    news_known: bool,
+    live_price_used: bool,
+    catalyst_relevance: str = "verified",
+) -> list[str]:
     miss = []
+    if catalyst_relevance == "unverified":
+        miss.append("catalyst_verified")
     if not earnings_known:
         miss.append("earnings_calendar")
     if f.spread_bps is None:
@@ -330,18 +339,19 @@ def run_scan(cfg: Config, md, fund, store: Store, now: datetime, mode: str = "fi
     fresh_since = prev.close if prev else session.open - timedelta(hours=17)
 
     # 7. score ----------------------------------------------------------------
+    issuer_aliases = {k.upper(): v for k, v in (cfg.get("issuer_aliases") or {}).items()}
     cards = []
     details = {}
     for s, f in feats.items():
         prof = profiles.get(s)
-        c = cat_mod.assess(s, news, fresh_since)
+        c = cat_mod.assess(s, news, fresh_since, prof.name if prof else "", issuer_aliases.get(s))
         etf = sector_for(prof.industry if prof else "", cfg["sector_etfs"])
         sector_pct = result.market.sector_pcts.get(etf) if etf else None
         mtype = momentum_type(f, c)
         code = category(f, prof, c, sector_pct)
         e_risk = earnings_risk(s, earnings, today, nxt.day if nxt else None)
         e_soon = upcoming_earnings(s, earnings, nxt.day if nxt else today)
-        missing = missing_inputs(f, prof, earnings_known, news_known, live_price_used=(s in live_used) or replay)
+        missing = missing_inputs(f, prof, earnings_known, news_known, (s in live_used) or replay, c.relevance)
         card = build_scorecard(f, mtype, code, c, result.market, etf, e_risk, e_soon, result.macro_events, cfg.raw, missing)
         cards.append((s, card, mtype))
         details[s] = (f, prof, c, etf, sector_pct, mtype, code)

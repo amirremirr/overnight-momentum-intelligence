@@ -92,6 +92,8 @@ def stock_block(r: dict, idx: int, targets: list[float], stop: float, detail: bo
         if r.get("headline_time"):
             t = to_et(datetime.fromisoformat(r["headline_time"])).strftime("%b %d %H:%M ET")
         fresh = "" if r.get("catalyst_fresh") else " [older]"
+        if r.get("catalyst") == "unverified":
+            fresh = " [unverified: may be another company]"
         h = e(r["headline"][:160])
         if r.get("headline_url"):
             h = f'<a href="{e(r["headline_url"])}">{h}</a>'

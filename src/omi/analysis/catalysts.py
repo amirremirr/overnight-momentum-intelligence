@@ -1,20 +1,24 @@
-"""Rule-based news classification.
+"""Rule-based news classification with an issuer-relevance check.
 
 Uses only real headlines/summaries with their publication time. Nothing is
-generated: the report quotes the headline, the source and the timestamp, so a
-catalyst can always be checked.
+generated: the report quotes the headline, the source and the timestamp.
 
-Priority rules (applied per headline, then across headlines):
-  1. Dilution always wins: any offering/placement language makes the item a
-     dilution item, whatever else it says.
-  2. Earnings are resolved by direction, not by the word "earnings":
-       beat or raised guidance only          -> earnings_beat   (+)
-       miss or cut/weak guidance only        -> earnings_miss / guidance_cut (-)
-       both (e.g. beat but cut the outlook)  -> earnings_mixed  (0)
-       results with no direction words       -> earnings_unclear (0)
-  3. Any other headline with both positive and negative signals is "mixed" (0).
-  4. Across headlines, fresh negative or mixed items are always recorded as
-     flags, so a positive headline cannot hide a negative one from the scorer.
+Step 1, relevance. A news provider's ticker tag is not trusted on its own
+(e.g. a Netcall plc story tagged NET, which is Cloudflare in the US). An item is:
+  verified    the company's name (or a configured alias) appears, or the
+              ticker appears with a US exchange tag, "$TICK", or as a 3+ letter
+              upper-case token
+  foreign     the ticker appears with a non-US exchange tag (LON:NET): discarded
+  unverified  neither: kept for display, never scored as a catalyst
+Unverified items cannot create a positive catalyst or a negative veto.
+
+Step 2, classification, with explicit priority:
+  dilution > acquisition target > earnings direction (mixed / miss / cut / beat)
+  > analyst rating change > price-target change > insider trade > recognition
+  > everything else (positive and negative together = "mixed").
+  * "award" alone is not a contract: personal or product awards are "recognition".
+  * Price-target changes are not upgrades. "to $78 from $72" is a raise,
+    "to $141" alone is "pt_adjusted" (direction unknown).
 """
 from __future__ import annotations
 
@@ -26,65 +30,92 @@ from ..data.models import NewsItem
 
 _I = re.IGNORECASE
 
-# --- earnings direction ------------------------------------------------------
-EARNINGS_TERMS = re.compile(r"\b(q[1-4]|quarter(ly)?|fiscal|earnings|eps|results|revenue|sales|profit)\b", _I)
+# --------------------------------------------------------------------------- relevance
+_SUFFIX = {
+    "inc", "incorporated", "corp", "corporation", "company", "co", "holdings", "holding", "group",
+    "plc", "ltd", "limited", "lp", "llc", "sa", "nv", "ag", "se", "the", "and", "&", "class", "a", "b", "c",
+}
+# First words that are too common to identify a company on their own.
+_COMMON = {
+    "general", "american", "first", "united", "international", "global", "national", "new", "west", "east",
+    "north", "south", "central", "digital", "advanced", "applied", "energy", "health", "bank", "capital",
+    "financial", "royal", "great", "pacific", "atlantic", "southern", "northern", "western", "eastern",
+    "universal", "standard", "data", "power", "home", "life", "real", "dollar", "rocket", "vertex", "target",
+    "apple", "oracle", "visa", "intel", "block", "gap", "ball", "dover", "crown", "eagle", "summit", "pioneer",
+}
+US_EXCH = r"(?:nyse|nasdaq|nyse american|nyse arca|amex|cboe|bats|otc)"
+FOREIGN_EXCH = r"(?:lon|lse|aim|tsx|tsxv|cse|asx|nzx|xetra|fra|etr|epa|ams|ebr|bit|bme|six|sto|cph|hel|osl|tyo|tse|hkex|hk|sgx|krx|nse|bse|jse)"
+
+
+def _norm(text: str) -> str:
+    t = re.sub(r"[^a-z0-9$ ]+", " ", text.lower().replace("&", " and "))
+    return f" {re.sub(r' +', ' ', t).strip()} "
+
+
+def name_keys(name: str, aliases: list[str] | None = None) -> list[str]:
+    """Phrases that identify the issuer in text, e.g. 'Bristol-Myers Squibb Company'
+    -> ['bristol myers squibb', 'bristol myers', 'bristol']."""
+    keys: list[str] = []
+    toks = _norm(name).split()
+    while toks and toks[0] == "the":
+        toks.pop(0)
+    while toks and toks[-1] in _SUFFIX:
+        toks.pop()
+    if toks:
+        keys.append(" ".join(toks))
+        if len(toks) >= 3:
+            keys.append(" ".join(toks[:2]))
+        if len(toks[0]) >= 4 and toks[0] not in _COMMON and not toks[0].isdigit():
+            keys.append(toks[0])
+    for a in aliases or []:
+        k = _norm(a).strip()
+        if k:
+            keys.append(k)
+    return list(dict.fromkeys(keys))
+
+
+def issuer_relevance(symbol: str, text: str, keys: list[str], ticker_aliases: list[str] | None = None) -> str:
+    sym = re.escape(symbol.upper())
+    if re.search(rf"\b{FOREIGN_EXCH}\s*:\s*{sym}\b", text, _I):
+        return "foreign"
+    if re.search(rf"\b{US_EXCH}\s*:\s*{sym}\b", text, _I) or re.search(rf"\${sym}\b", text):
+        return "verified"
+    if len(symbol) >= 3 and re.search(rf"(?<![A-Za-z]){sym}(?![A-Za-z])", text):
+        return "verified"
+    for t in ticker_aliases or []:
+        if re.search(rf"(?<![A-Za-z]){re.escape(t)}(?![A-Za-z])", text):
+            return "verified"
+    n = _norm(text)
+    if any(f" {k} " in n for k in keys):
+        return "verified"
+    return "unverified"
+
+
+# --------------------------------------------------------------------------- earnings
+EARNINGS_TERMS = re.compile(r"\b(q[1-4]|quarter(ly)?|fiscal|earnings|eps|results|revenue|sales|profit|guidance)\b", _I)
 EST = r"(estimates?|expectations?|consensus|views?|forecasts?|street|analysts?)"
 BEAT = re.compile(
-    rf"\b(beats?|beat|tops?|topped|exceeds?|exceeded|surpass(es|ed)?|better[- ]than[- ]expected)\b[^.]*\b{EST}\b"
+    rf"\b(beats?|tops?|topped|exceeds?|exceeded|surpass(es|ed)?|better[- ]than[- ]expected)\b.{{0,80}}?\b{EST}\b"
     r"|\brecord (revenue|quarter|sales|profit)\b",
     _I,
 )
-RAISE = re.compile(r"\b(raises?|raised|boosts?|lifts?|ups|hikes?|increases?)\b[^.]*\b(guidance|outlook|forecast)\b", _I)
+RAISE = re.compile(r"\b(raises?|raised|boosts?|lifts?|ups|hikes?|increases?)\b.{0,80}?\b(guidance|outlook|forecast)\b", _I)
 MISS = re.compile(
-    rf"\b(miss(es|ed)?|falls? short|fell short|below|worse[- ]than[- ]expected|disappointing|lags?)\b[^.]*\b{EST}\b"
+    rf"\b(miss(es|ed)?|falls? short|fell short|below|worse[- ]than[- ]expected|disappointing|lags?)\b.{{0,80}}?\b{EST}\b"
     r"|\bmiss(es|ed)\b",
     _I,
 )
 CUT = re.compile(
-    r"\b(cuts?|lowers?|lowered|slash(es|ed)?|reduces?|reduced|withdraws?|withdrew|suspends?)\b[^.]*\b(guidance|outlook|forecast)\b"
-    r"|\b(weak|weaker|soft|softer|disappointing)\b[^.]*\b(guidance|outlook|forecast)\b"
+    r"\b(cuts?|lowers?|lowered|slash(es|ed)?|reduces?|reduced|withdraws?|withdrew|suspends?)\b.{0,80}?\b(guidance|outlook|forecast)\b"
+    r"|\b(weak|weaker|soft|softer|disappointing)\b.{0,80}?\b(guidance|outlook|forecast)\b"
     r"|\b(profit|revenue|sales) warning\b|\bwarns?\b",
     _I,
 )
-
-# --- other categories: (category, polarity, strength 1-5, regex) ---------------
-RULES: list[tuple[str, int, float, re.Pattern]] = [
-    ("acquisition_target", 0, 2.0, re.compile(r"\b(to be acquired|agrees? to be acquired|definitive agreement to be acquired|takeover offer for|buyout of|go(ing)? private|acquired by)\b", _I)),
-    ("dilution", -1, 1.0, re.compile(r"\b(public offering|registered direct|private placement|at-the-market|atm (program|offering)|shelf registration|convertible (senior )?notes?|pricing of [^.]*offering|prices? [^.]*offering|warrants?|dilut)", _I)),
-    ("contract", 1, 4.0, re.compile(r"\b(contract|awarded|award|partnership|partners with|collaboration|agreement with|selected by|order from|purchase order|supply deal|deal with|licen[cs]e agreement)\b", _I)),
-    ("regulatory_positive", 1, 4.5, re.compile(r"\b(fda (approval|approves|clears|clearance|grants)|approv(al|es|ed)|clearance|breakthrough (therapy )?designation|positive (topline|phase|results|data))\b", _I)),
-    ("regulatory_negative", -1, 1.5, re.compile(r"\b(complete response letter|crl|rejects?|clinical hold|fails? to meet|investigation|subpoena|lawsuit|sued|recall|delist)", _I)),
-    ("analyst_upgrade", 1, 4.0, re.compile(r"\b(upgrade[sd]?|raises? (price )?target|price target (raised|increased|to \$)|initiates? [^.]* (buy|outperform|overweight)|reiterates? (buy|outperform|overweight))\b", _I)),
-    ("analyst_downgrade", -1, 1.5, re.compile(r"\b(downgrade[sd]?|cuts? (price )?target|lowers? (price )?target)\b", _I)),
-    ("acquirer_mna", 1, 3.5, re.compile(r"\b(to acquire|acquires|acquisition of|merger|merge with)\b", _I)),
-    ("product", 1, 3.0, re.compile(r"\b(launch(es|ed)?|unveils?|introduces?|announces? new|expands?)\b", _I)),
-    ("speculative", 0, 2.0, re.compile(r"\b(short squeeze|meme|retail traders|wallstreetbets|reddit|unusual options|social media)\b", _I)),
-    ("sector_move", 0, 2.5, re.compile(r"\b(shares (rise|jump|rally|gain|climb|surge|soar)|stocks? (rise|jump|rally|gain|climb|surge|soar)|sector|peers)\b", _I)),
-]
-
-NEGATIVE = {"dilution", "earnings_miss", "guidance_cut", "regulatory_negative", "analyst_downgrade"}
-CAUTION = {"earnings_mixed", "mixed", "acquisition_target", "speculative"}
-
-
-@dataclass
-class CatalystAssessment:
-    category: str = "none"           # chosen category for the stock
-    polarity: int = 0
-    strength: float = 2.0            # 1-5 contribution before scoring adjustments
-    fresh: bool = False              # published since the previous session's close
-    headline: str = ""
-    source: str = ""
-    url: str = ""
-    published: datetime | None = None
-    flags: list[str] = field(default_factory=list)   # fresh negative / caution categories from ANY item
-    n_fresh: int = 0
-    n_recent: int = 0
+RESULTS = re.compile(r"\b(reports?|reported|announces?|posts?)\b.{0,80}?\b(results|earnings|eps|quarter)\b|\b(provides?|issues?|initiates?)\b.{0,80}?\bguidance\b", _I)
 
 
 def earnings_direction(text: str) -> tuple[str, int, float] | None:
     beat, raise_, miss, cut = bool(BEAT.search(text)), bool(RAISE.search(text)), bool(MISS.search(text)), bool(CUT.search(text))
-    if not (beat or raise_ or miss or cut or EARNINGS_TERMS.search(text)):
-        return None
     pos, neg = beat or raise_, miss or cut
     if pos and neg:
         return ("earnings_mixed", 0, 2.0)
@@ -92,7 +123,93 @@ def earnings_direction(text: str) -> tuple[str, int, float] | None:
         return ("guidance_cut", -1, 1.5) if cut and not miss else ("earnings_miss", -1, 1.5)
     if pos:
         return ("earnings_beat", 1, 5.0)
-    return None  # only generic words like "revenue": decided below
+    if RESULTS.search(text) and EARNINGS_TERMS.search(text):
+        return ("earnings_unclear", 0, 2.5)
+    return None
+
+
+# --------------------------------------------------------------------------- analysts
+UPGRADE = re.compile(r"\bupgrade[sd]?\b|\b(raises?|lifts?) .{0,80}?\brating\b|\binitiates? .{0,80}?\b(buy|outperform|overweight|strong buy)\b", _I)
+DOWNGRADE = re.compile(r"\bdowngrade[sd]?\b|\b(cuts?|lowers?) .{0,80}?\brating\b|\binitiates? .{0,80}?\b(sell|underperform|underweight)\b", _I)
+PT = re.compile(r"\b(price targets?|pt|target prices?)\b", _I)
+PT_UP = re.compile(r"\b(raises?|raised|lifts?|boosts?|increases?|ups|hikes?)\b.{0,80}?\b(price targets?|target prices?)\b|\b(price targets?|target prices?)\b.{0,80}?\b(raised|increased|lifted)\b", _I)
+PT_DOWN = re.compile(r"\b(cuts?|lowers?|lowered|reduces?|slash(es|ed)?|trims?)\b.{0,80}?\b(price targets?|target prices?)\b|\b(price targets?|target prices?)\b.{0,80}?\b(cut|lowered|reduced|trimmed)\b", _I)
+PT_FROM_TO = re.compile(r"\bto \$?([\d,]+(?:\.\d+)?)\s*(?:from|vs\.?) \$?([\d,]+(?:\.\d+)?)", _I)
+
+
+def analyst_action(text: str) -> tuple[str, int, float] | None:
+    if UPGRADE.search(text) and not DOWNGRADE.search(text):
+        return ("analyst_upgrade", 1, 4.0)
+    if DOWNGRADE.search(text) and not UPGRADE.search(text):
+        return ("analyst_downgrade", -1, 1.5)
+    if not PT.search(text):
+        return None
+    m = PT_FROM_TO.search(text)
+    if m:
+        new, old = float(m.group(1).replace(",", "")), float(m.group(2).replace(",", ""))
+        if new > old:
+            return ("pt_raise", 1, 3.0)
+        if new < old:
+            return ("pt_cut", -1, 2.0)
+        return ("pt_adjusted", 0, 2.5)
+    if PT_UP.search(text):
+        return ("pt_raise", 1, 3.0)
+    if PT_DOWN.search(text):
+        return ("pt_cut", -1, 2.0)
+    return ("pt_adjusted", 0, 2.5)
+
+
+# --------------------------------------------------------------------------- other categories
+OFFICER = r"(ceo|cfo|coo|cto|cmo|chief|director|officer|president|vice president|evp|svp|chair(man|woman)?|founder|insider|executive)"
+INSIDER_SELL = re.compile(rf"\b{OFFICER}\b.{{0,80}}?\b(sells?|sold|disposes?|files notice of intent to sell)\b|\bintent to sell shares\b|\binsider sell", _I)
+INSIDER_BUY = re.compile(rf"\b{OFFICER}\b.{{0,80}}?\b(buys?|bought|purchases?|purchased|acquires?) .{{0,80}}?\bshares\b|\binsider buy", _I)
+RECOGNITION = re.compile(
+    r"\b(honou?red|hall of fame|award[- ]winning|recogni[sz]ed (as|by|for|among)|named (to|one of|among|a|as)|"
+    r"ranked|listed among)\b|\b(receives?|received|wins?|won|earns?|earned)\b.{0,80}?\b(award|prize|rating|recognition|certification|accolade|honou?r)\b"
+    r"|\baward\b.{0,80}?\b(ceo|cfo|chief|executive|founder|president)\b",
+    _I,
+)
+CONTRACT = re.compile(
+    r"\b(contracts?|purchase orders?|supply (deal|agreement)|partnership|partners with|collaborat\w* with|"
+    r"strategic (agreement|alliance)|agreement with|selected by|order from|licen[cs]e agreement|deal with)\b"
+    r"|\b(wins?|won|awarded|secures?|secured|lands?|landed)\b.{0,80}?\b(contract|order|deal|tender)\b",
+    _I,
+)
+
+RULES: list[tuple[str, int, float, re.Pattern]] = [
+    ("acquisition_target", 0, 2.0, re.compile(r"\b(to be acquired|agrees? to be acquired|definitive agreement to be acquired|takeover offer for|buyout of|go(ing)? private|acquired by)\b", _I)),
+    ("dilution", -1, 1.0, re.compile(r"\b(public offering|registered direct|private placement|at-the-market|atm (program|offering)|shelf registration|convertible (senior )?notes?|pricing of .{0,80}?offering|prices? .{0,80}?offering|warrants?|dilut)", _I)),
+    ("regulatory_positive", 1, 4.5, re.compile(r"\b(fda (approval|approves|clears|clearance|grants)|receives? .{0,80}?approval|approv(al|es|ed) (of|for|by)|breakthrough (therapy )?designation|positive (topline|phase|pivotal|results|data))\b", _I)),
+    ("regulatory_negative", -1, 1.5, re.compile(r"\b(complete response letter|clinical hold|fda (rejects|declines)|rejected by (the )?fda|fails? to meet .{0,80}?endpoint|"
+                                                 r"(sec|doj|ftc|fda|federal|regulators?|government|antitrust|criminal|state) (investigation|probe|lawsuit|charges)|"
+                                                 r"under investigation|investigation (into|of) |subpoena|class action|sued by|files? (a )?lawsuit against|recalls?\b|delist)", _I)),
+    ("acquirer_mna", 1, 3.5, re.compile(r"\b(to acquire|acquires|acquisition of|merger|merge with)\b", _I)),
+    ("product", 1, 3.0, re.compile(r"\b(launch(es|ed)?|unveils?|introduces?|announces? new|expands?|debuts?)\b", _I)),
+    ("speculative", 0, 2.0, re.compile(r"\b(short squeeze|meme|retail traders|wallstreetbets|reddit|unusual options|social media)\b", _I)),
+    ("sector_move", 0, 2.5, re.compile(r"\b(shares (rise|jump|rally|gain|climb|surge|soar)|stocks? (rise|jump|rally|gain|climb|surge|soar)|sector|peers)\b", _I)),
+]
+
+NEGATIVE = {"dilution", "earnings_miss", "guidance_cut", "regulatory_negative", "analyst_downgrade"}
+CAUTION = {"earnings_mixed", "mixed", "acquisition_target", "speculative"}
+NON_CATALYST = {"recognition", "insider_sale", "pt_adjusted", "other_news", "sector_move", "unverified", "none"}
+
+
+@dataclass
+class CatalystAssessment:
+    category: str = "none"
+    polarity: int = 0
+    strength: float = 2.0
+    fresh: bool = False
+    headline: str = ""
+    source: str = ""
+    url: str = ""
+    published: datetime | None = None
+    flags: list[str] = field(default_factory=list)   # fresh negative / caution categories from verified items
+    n_fresh: int = 0
+    n_recent: int = 0
+    relevance: str = "none"          # relevance of the chosen item: verified | unverified | none
+    n_unverified: int = 0            # items dropped as not about this issuer
+    n_foreign: int = 0
 
 
 def classify_headline(text: str) -> list[tuple[str, int, float]]:
@@ -101,9 +218,24 @@ def classify_headline(text: str) -> list[tuple[str, int, float]]:
     ed = earnings_direction(text)
     if ed:
         hits.append(ed)
-    elif EARNINGS_TERMS.search(text) and re.search(r"\b(reports?|results|earnings|eps|q[1-4])\b", text, _I):
-        hits.append(("earnings_unclear", 0, 2.5))
+    aa = analyst_action(text)
+    if aa:
+        hits.append(aa)
+    if INSIDER_SELL.search(text):
+        hits.append(("insider_sale", 0, 2.0))
+    elif INSIDER_BUY.search(text):
+        hits.append(("insider_buy", 1, 3.0))
+    if RECOGNITION.search(text):
+        hits.append(("recognition", 0, 2.0))
+    if CONTRACT.search(text):
+        hits.append(("contract", 1, 4.0))
     return hits
+
+
+PRIORITY = (
+    "dilution", "acquisition_target", "earnings_mixed", "earnings_miss", "guidance_cut", "earnings_beat",
+    "analyst_upgrade", "analyst_downgrade", "pt_raise", "pt_cut", "pt_adjusted", "insider_sale", "insider_buy",
+)
 
 
 def resolve(hits: list[tuple[str, int, float]]) -> tuple[str, int, float]:
@@ -111,11 +243,15 @@ def resolve(hits: list[tuple[str, int, float]]) -> tuple[str, int, float]:
     if not hits:
         return ("other_news", 0, 2.5)
     cats = {h[0] for h in hits}
-    if "dilution" in cats:
-        return ("dilution", -1, 1.0)
-    for special in ("acquisition_target", "earnings_mixed", "earnings_miss", "guidance_cut", "earnings_beat"):
+    for special in PRIORITY:
         if special in cats:
             return next(h for h in hits if h[0] == special)
+    if "recognition" in cats:
+        # an award, honour or ranking is not a business event
+        return next(h for h in hits if h[0] == "recognition")
+    if "earnings_unclear" in cats and not ({"regulatory_positive", "regulatory_negative", "contract"} & cats):
+        return next(h for h in hits if h[0] == "earnings_unclear")
+    hits = [h for h in hits if h[0] != "earnings_unclear"] or hits
     pos = [h for h in hits if h[1] > 0]
     neg = [h for h in hits if h[1] < 0]
     if pos and neg:
@@ -127,29 +263,56 @@ def resolve(hits: list[tuple[str, int, float]]) -> tuple[str, int, float]:
     return max(hits, key=lambda h: h[2])
 
 
-def assess(symbol: str, items: list[NewsItem], fresh_since: datetime) -> CatalystAssessment:
-    """Pick the most informative item. Fresh = published after the previous close."""
+def assess(
+    symbol: str,
+    items: list[NewsItem],
+    fresh_since: datetime,
+    issuer_name: str = "",
+    aliases: list[str] | None = None,
+) -> CatalystAssessment:
+    """Pick the most informative item about this issuer. Fresh = after the previous close.
+
+    Without an issuer name (no profile) every item is treated as unverified.
+    """
+    keys = name_keys(issuer_name, aliases) if issuer_name else [_norm(a).strip() for a in (aliases or [])]
+    ticker_aliases = [a for a in (aliases or []) if a.isupper()]
     own = [n for n in items if symbol in (n.symbols or [])]
-    # Prefer items that mention few tickers (a 20-ticker roundup is weak evidence).
     own.sort(key=lambda n: (len(n.symbols or []) > 3, -n.created_at.timestamp()))
     out = CatalystAssessment(n_recent=len(own))
     best_rank = -1.0
+    best_unverified: NewsItem | None = None
     for n in own:
+        text = f"{n.headline}. {n.summary}"
+        rel = issuer_relevance(symbol, text, keys, ticker_aliases)
         is_fresh = n.created_at >= fresh_since
+        if rel == "foreign":
+            out.n_foreign += 1
+            continue
+        if rel == "unverified":
+            out.n_unverified += 1
+            if is_fresh and best_unverified is None:
+                best_unverified = n
+            continue
         roundup = len(n.symbols or []) > 3
         if is_fresh:
             out.n_fresh += 1
-        cat, pol, strength = resolve(classify_headline(f"{n.headline}. {n.summary}"))
+        cat, pol, strength = resolve(classify_headline(text))
         if is_fresh and (cat in NEGATIVE or cat in CAUTION) and not roundup and cat not in out.flags:
             out.flags.append(cat)
-        # Rank: fresh first; within that, the most decision-relevant item. Negative
-        # and mixed items rank by "importance" (5 - strength) so they are not
-        # buried under a weaker positive headline.
-        relevance = strength if pol > 0 else (5 - strength if pol < 0 or cat in CAUTION else strength)
-        rank = (10 if is_fresh else 0) + relevance - (1.5 if roundup else 0)
+        relevance_rank = strength if pol > 0 else (5 - strength if pol < 0 or cat in CAUTION else strength)
+        if cat in NON_CATALYST:
+            relevance_rank = min(relevance_rank, 2.0)
+        rank = (10 if is_fresh else 0) + relevance_rank - (1.5 if roundup else 0)
         if rank > best_rank:
             best_rank = rank
             out.category, out.polarity, out.strength = cat, pol, strength
             out.fresh = is_fresh
+            out.relevance = "verified"
             out.headline, out.source, out.url, out.published = n.headline, n.source, n.url, n.created_at
+    # Nothing fresh and verified, but fresh items exist that may be about another company.
+    if best_unverified is not None and not (out.fresh and out.relevance == "verified"):
+        n = best_unverified
+        out.category, out.polarity, out.strength, out.fresh = "unverified", 0, 2.0, False
+        out.relevance = "unverified"
+        out.headline, out.source, out.url, out.published = n.headline, n.source, n.url, n.created_at
     return out

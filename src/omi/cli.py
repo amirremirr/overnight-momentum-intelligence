@@ -163,7 +163,8 @@ def cmd_evaluate(cfg, store, notifier) -> None:
     ev = evaluate(store, cfg.get("review") or {}, since=store.last_evaluation_end())
     path = reporting.write_workbook(ev, cfg.export_dir)
     notifier.send(reporting.telegram_text(ev), f"OMI evaluation {ev.period_end}", path, force_attach=True)
-    reporting.record(store, ev)
+    if ev.health["history_observations"]:
+        reporting.record(store, ev)   # an empty report must not move the start of the next review window
 
 
 def cmd_weekly(cfg, store, notifier, now) -> None:

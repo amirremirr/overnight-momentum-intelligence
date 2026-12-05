@@ -520,10 +520,18 @@ def _r(x, nd: int = 2):
     return round(float(x), nd)
 
 
-def persist(store: Store, res: ScanResult) -> None:
+def persist(store: Store, res: ScanResult, run_id: int | None = None) -> int:
+    """Store a scan. `run_id` links observations to the run that produced them;
+    without one (tests, ad-hoc use) a completed run record is created."""
+    if run_id is None:
+        run_id = store.start_run(res.run_date, res.mode)
+        store.finish_run(run_id, "ok", run_date=res.run_date,
+                         strategy_version=res.identity.version if res.identity else None, regime=res.regime)
+    for r in res.rows:
+        r["run_id"] = run_id
     store.save_candidates(res.run_date, res.mode, res.rows)
     version = res.identity.version if res.identity else None
-    store.save_observations(res.run_date, res.mode, [
+    store.save_observations(run_id, [
         {**o, "run_date": res.run_date, "mode": res.mode, "strategy_version": version, "regime": res.regime}
         for o in res.observations.values()
     ])
@@ -532,3 +540,4 @@ def persist(store: Store, res: ScanResult) -> None:
         "vixy": res.market.vixy_pct, "tlt": res.market.tlt_pct, "sectors": res.market.sector_pcts,
         "tone": res.market.tone, "macro": res.macro_events, "regime": res.regime,
     })
+    return run_id

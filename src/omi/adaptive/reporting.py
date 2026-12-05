@@ -22,12 +22,19 @@ def _fmt(f: Finding) -> str:
 
 def telegram_text(ev: Evaluation) -> str:
     h = ev.health
-    out = [f"<b>OMI evaluation: strategy v{e(ev.strategy_version)}</b>",
-           f"<i>{e(ev.period_start)} to {e(ev.period_end)}: {ev.n_sessions} new sessions, {h['sessions_with_outcomes']} in total</i>",
-           ""]
-    out.append(f"Data: {h['observations']:,} observations with outcomes, {h['scored']} scored, {h['candidates']} candidates. "
-               f"Failed runs: {h['failed_runs']}. Outcomes pending: {h['pending_outcomes']}. "
-               f"Unverified news among scored: {h['unverified_news_share']:.0%}. AI spend this month: ${h['ai_spend_month_usd']:.3f}.")
+    out = [f"<b>OMI evaluation: strategy v{e(ev.strategy_version)}</b>", ""]
+    new_span = f"{ev.period_start} to {ev.period_end}" if ev.n_sessions else "none"
+    out.append(f"<b>New since the last report</b> ({e(new_span)}): {h['new_sessions']} sessions, "
+               f"{h['new_observations']:,} observations, {h['new_scored']} scored, {h['new_candidates']} candidates.")
+    if not ev.new_verdict_table.empty:
+        parts = [f"{v}: excess {row['mean_excess']:+.2f}% (n {int(row['n'])})" for v, row in ev.new_verdict_table.iterrows()]
+        out.append("  New sessions by verdict: " + e("; ".join(parts)))
+    out.append(f"<b>History used for all statistics below</b> ({e(ev.history_start)} to {e(ev.period_end)}): "
+               f"{h['history_sessions']} sessions, {h['history_observations']:,} observations, {h['history_scored']} scored, "
+               f"{h['history_candidates']} candidates (cumulative, one scan per day, current version only).")
+    out.append(f"Health: failed runs {h['failed_runs']}, outcomes pending {h['pending_outcomes']}, "
+               f"gave up (missing data) {h['missing_data_outcomes']}, unverified news among scored {h['unverified_news_share']:.0%}, "
+               f"AI spend this month ${h['ai_spend_month_usd']:.3f}.")
     out.append("")
     out.append("<b>Outcome measure:</b> next-day close-to-close, net of costs, minus SPY.")
     if not ev.score_terciles.empty:
@@ -46,7 +53,7 @@ def telegram_text(ev: Evaluation) -> str:
             parts.append(f"{v}: excess {row['mean_excess']:+.2f}%{net5}" + (f" (n {n})" if n else ""))
         out.append("<b>By verdict:</b> " + e("; ".join(parts)))
     out.append("")
-    out.append("<b>Strongest factor signals</b> (daily rank correlation with the outcome)")
+    out.append("<b>Strongest factor signals</b> (daily rank correlation with the outcome, full history)")
     for f in ev.factors[:5]:
         out.append("  " + e(_fmt(f)))
     out.append("<b>Groups</b>")
@@ -67,12 +74,16 @@ def write_workbook(ev: Evaluation, out_dir: Path) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"omi_evaluation_{ev.period_end or 'empty'}.xlsx"
     with pd.ExcelWriter(path, engine="openpyxl") as xw:
-        pd.DataFrame([{"period_start": ev.period_start, "period_end": ev.period_end, "strategy_version": ev.strategy_version,
-                       "sessions": ev.n_sessions, "conclusion": ev.conclusion, **ev.health}]).T.to_excel(xw, sheet_name="summary", header=False)
-        for name, items in (("factors", ev.factors), ("groups", ev.groups), ("filters", ev.filters)):
+        pd.DataFrame([{"strategy_version": ev.strategy_version,
+                       "new_period_start": ev.period_start, "new_period_end": ev.period_end, "new_sessions": ev.n_sessions,
+                       "history_start (statistics use all of this)": ev.history_start, "history_sessions": ev.n_history_sessions,
+                       "conclusion": ev.conclusion, **ev.health}]).T.to_excel(xw, sheet_name="summary", header=False)
+        for name, df in (("NEW_by_verdict", ev.new_verdict_table), ("NEW_filter_outcomes", ev.new_filter_table)):
+            (df if not df.empty else pd.DataFrame({"note": ["no new sessions"]})).to_excel(xw, sheet_name=name)
+        for name, items in (("ALL_factors", ev.factors), ("ALL_groups", ev.groups), ("ALL_filters", ev.filters)):
             pd.DataFrame([asdict(f) for f in items]).to_excel(xw, sheet_name=name, index=False)
-        for name, df in (("by_verdict", ev.verdict_table), ("score_terciles", ev.score_terciles),
-                         ("filter_outcomes", ev.filter_table), ("pct_buckets", ev.pct_table), ("regimes", ev.regime_table)):
+        for name, df in (("ALL_by_verdict", ev.verdict_table), ("ALL_score_terciles", ev.score_terciles),
+                         ("ALL_filter_outcomes", ev.filter_table), ("ALL_pct_buckets", ev.pct_table), ("ALL_regimes", ev.regime_table)):
             (df if not df.empty else pd.DataFrame({"note": ["no data yet"]})).to_excel(xw, sheet_name=name)
     return path
 

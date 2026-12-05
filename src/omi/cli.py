@@ -110,7 +110,7 @@ def cmd_scan(cfg, md, fund, store, notifier, now, mode) -> None:
         if res is None:
             store.finish_run(run_id, "skipped", notes="not a trading day")
             return
-        persist(store, res)
+        persist(store, res, run_id)
         ident = res.identity
         store.finish_run(
             run_id, "ok", run_date=res.run_date, n_scanned=res.n_universe, n_scored=res.n_scored,

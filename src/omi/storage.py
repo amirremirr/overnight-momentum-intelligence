@@ -85,9 +85,11 @@ CREATE TABLE IF NOT EXISTS candidates (
     data_through TEXT,
     strategy_version TEXT,
     regime TEXT,
+    run_id INTEGER,
     PRIMARY KEY (run_date, mode, symbol)
 );
 CREATE TABLE IF NOT EXISTS observations (
+    run_id INTEGER NOT NULL,
     run_date TEXT NOT NULL,
     mode TEXT NOT NULL,
     symbol TEXT NOT NULL,
@@ -116,11 +118,15 @@ CREATE TABLE IF NOT EXISTS observations (
     category TEXT,
     catalyst TEXT,
     market_cap_musd REAL,
-    PRIMARY KEY (run_date, mode, symbol)
+    PRIMARY KEY (run_id, symbol)
 );
+CREATE INDEX IF NOT EXISTS ix_observations_date ON observations(run_date, mode);
 CREATE TABLE IF NOT EXISTS obs_outcomes (
+    run_id INTEGER NOT NULL,
     run_date TEXT NOT NULL,
     symbol TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ok',      -- ok | missing_data (terminal: gave up after the grace period)
+    note TEXT,
     entry_close REAL,
     next_date TEXT,
     next_open REAL,
@@ -134,7 +140,7 @@ CREATE TABLE IF NOT EXISTS obs_outcomes (
     net_c2c_pct REAL,
     spy_c2c_pct REAL,
     excess_c2c_pct REAL,
-    PRIMARY KEY (run_date, symbol)
+    PRIMARY KEY (run_id, symbol)
 );
 CREATE TABLE IF NOT EXISTS evaluations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -223,8 +229,34 @@ class Store:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.conn() as c:
+            self._rekey_old_tables(c)
             c.executescript(SCHEMA)
             self._migrate(c)
+
+    @staticmethod
+    def _rekey_old_tables(c: sqlite3.Connection) -> None:
+        """Databases created before run_id existed keyed observations by date. Rebuild
+        those tables keyed by run_id, assigning each old row to the latest successful
+        run of its date (the only run whose observations survived anyway)."""
+        exists = lambda t: c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (t,)).fetchone()  # noqa: E731
+        for table in ("observations", "obs_outcomes"):
+            if not exists(table):
+                continue
+            cols = [r[1] for r in c.execute(f"PRAGMA table_info({table})")]
+            if "run_id" in cols:
+                continue
+            mode_expr = "o.mode" if "mode" in cols else "'final'"
+            c.execute(f"ALTER TABLE {table} RENAME TO {table}_old")
+            create = SCHEMA[SCHEMA.index(f"CREATE TABLE IF NOT EXISTS {table} ("):]
+            create = create[: create.index(");") + 2]
+            c.execute(create)
+            new_cols = [r[1] for r in c.execute(f"PRAGMA table_info({table})")]
+            common = [x for x in cols if x in new_cols]
+            run_expr = (f"COALESCE((SELECT MAX(r.id) FROM runs r WHERE r.run_date = o.run_date AND r.mode = {mode_expr} "
+                        f"AND r.status = 'ok'), -1)")
+            c.execute(f"INSERT INTO {table} ({', '.join(common)}, run_id) "
+                      f"SELECT {', '.join('o.' + x for x in common)}, {run_expr} FROM {table}_old o")
+            c.execute(f"DROP TABLE {table}_old")
 
     @staticmethod
     def _migrate(c: sqlite3.Connection) -> None:
@@ -235,6 +267,7 @@ class Store:
                 continue
             name = stmt.split("EXISTS")[1].split("(")[0].strip()
             body = stmt[stmt.index("(") + 1 : stmt.rindex(")")]
+            body = re.sub(r"--[^\n]*", "", body)
             body = re.sub(r"PRIMARY KEY\s*\([^)]*\)", "", body)
             cols = []
             for part in body.split(","):
@@ -388,40 +421,64 @@ class Store:
             )
 
     # ---------------------------------------------------------------- observations
-    def save_observations(self, run_date: str, mode: str, rows: list[dict]) -> None:
+    def save_observations(self, run_id: int, rows: list[dict]) -> None:
+        """Observations of one scan run. A rerun gets its own run_id, so earlier
+        scans of the same day are preserved, never replaced."""
         if not rows:
             return
-        cols = sorted({k for r in rows for k in r})
+        cols = sorted({k for r in rows for k in r} | {"run_id"})
         with self.conn() as c:
-            c.execute("DELETE FROM observations WHERE run_date=? AND mode=?", (run_date, mode))
             c.executemany(
-                f"INSERT INTO observations({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
-                [[_jsonable(r.get(k)) for k in cols] for r in rows],
+                f"INSERT OR REPLACE INTO observations({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                [[_jsonable(run_id if k == "run_id" else r.get(k)) for k in cols] for r in rows],
             )
 
-    def pending_observation_dates(self) -> list[str]:
+    def pending_observation_runs(self) -> list[tuple[int, str]]:
+        """(run_id, run_date) of final scans that still have observations without
+        an outcome row. Completion is per stock: a run stays pending until every
+        observation has an outcome or a terminal 'missing_data' row."""
         q = """
-        SELECT DISTINCT o.run_date FROM observations o
-        WHERE o.mode='final'
-          AND NOT EXISTS (SELECT 1 FROM obs_outcomes x WHERE x.run_date=o.run_date)
-        ORDER BY o.run_date
+        SELECT DISTINCT o.run_id, o.run_date FROM observations o
+        JOIN runs r ON r.id = o.run_id AND r.status = 'ok'
+        WHERE o.mode = 'final'
+          AND NOT EXISTS (SELECT 1 FROM obs_outcomes x WHERE x.run_id = o.run_id AND x.symbol = o.symbol)
+        ORDER BY o.run_date, o.run_id
         """
         with self.conn() as c:
-            return [r[0] for r in c.execute(q).fetchall()]
+            return [(int(r[0]), r[1]) for r in c.execute(q).fetchall()]
 
-    def observations_for(self, run_date: str, mode: str = "final") -> list[dict]:
+    def pending_observation_count(self) -> int:
+        q = """
+        SELECT COUNT(*) FROM observations o JOIN runs r ON r.id = o.run_id AND r.status = 'ok'
+        WHERE o.mode = 'final'
+          AND NOT EXISTS (SELECT 1 FROM obs_outcomes x WHERE x.run_id = o.run_id AND x.symbol = o.symbol)
+        """
+        with self.conn() as c:
+            return int(c.execute(q).fetchone()[0])
+
+    def observations_without_outcome(self, run_id: int) -> list[dict]:
         with self.conn() as c:
             return [dict(r) for r in c.execute(
-                "SELECT * FROM observations WHERE run_date=? AND mode=?", (run_date, mode)).fetchall()]
+                """SELECT o.* FROM observations o WHERE o.run_id = ?
+                   AND NOT EXISTS (SELECT 1 FROM obs_outcomes x WHERE x.run_id = o.run_id AND x.symbol = o.symbol)""",
+                (run_id,)).fetchall()]
+
+    def observations_for(self, run_date: str, mode: str = "final", run_id: int | None = None) -> list[dict]:
+        """Observations of one run (default: the latest run of that date and mode)."""
+        with self.conn() as c:
+            if run_id is None:
+                row = c.execute("SELECT MAX(run_id) FROM observations WHERE run_date=? AND mode=?", (run_date, mode)).fetchone()
+                run_id = row[0] if row else None
+            return [dict(r) for r in c.execute("SELECT * FROM observations WHERE run_id=?", (run_id,)).fetchall()]
 
     def save_obs_outcomes(self, rows: list[dict]) -> None:
         if not rows:
             return
-        cols = list(rows[0].keys())
+        cols = sorted({k for r in rows for k in r})
         with self.conn() as c:
             c.executemany(
                 f"INSERT OR REPLACE INTO obs_outcomes({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
-                [[r[k] for k in cols] for r in rows],
+                [[r.get(k) for k in cols] for r in rows],
             )
 
     def query(self, sql: str, params: tuple = ()) -> pd.DataFrame:

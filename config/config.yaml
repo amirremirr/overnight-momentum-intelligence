@@ -88,6 +88,7 @@ review:
   min_obs_for_evidence: 60           # below this, a finding is "insufficient evidence"
   min_days_for_evidence: 10          # distinct trading days needed before any finding counts
   min_abs_t: 2.5                     # |t| needed (and same sign in both halves of the period)
+  outcome_grace_days: 3              # retry missing price data this long after the next close, then mark missing_data
 
 observation:
   # Besides the stocks the scan analyses, record every stock in this broad band so

@@ -108,21 +108,31 @@ def run_outcomes(cfg: Config, md, store: Store, now: datetime) -> list[str]:
         # Whole holding window: scan-day after-hours, next-day premarket, next regular session.
         intra = md.bars(syms, "5Min", sess.close, nxt.close)
         phase_of = lambda t: bar_phase(t, sess, nxt)  # noqa: E731
+        give_up = now >= nxt.close + timedelta(days=int((cfg.get("review") or {}).get("outcome_grace_days", 3)))
+
+        def missing(sym: str, what: str) -> None:
+            # Retried on later runs; written as a terminal row only after the grace period.
+            if give_up:
+                store.save_outcome({"run_date": run_date, "symbol": sym, "verdict": None, "score": None,
+                                    "next_date": nxt.day.isoformat(), "result_05": "missing_data",
+                                    "result_10": "missing_data", "phase_05": what})
+
         for r in rows:
             s = r["symbol"]
             dd = daily.get(s)
-            if dd is None or dd.empty:
-                continue
-            day_rows = dd[dd["t"].dt.date == d]
-            if day_rows.empty:
+            day_rows = dd[dd["t"].dt.date == d] if dd is not None and not dd.empty else None
+            if day_rows is None or day_rows.empty:
+                missing(s, "no scan-day bar")
                 continue
             entry = float(day_rows.iloc[-1]["c"])
             window = intra.get(s, pd.DataFrame())
             if window is None or window.empty:
+                missing(s, "no intraday bars")
                 continue
             window = window[(window["t"] >= sess.close) & (window["t"] < nxt.close)].reset_index(drop=True)
             rth = session_bars(window, nxt.open, nxt.close)
             if rth.empty:
+                missing(s, "no next-session bars")
                 continue
             ext = window[window["t"] < nxt.open]
             row = {
@@ -161,6 +171,8 @@ def weekly_stats(store: Store, since: str | None = None) -> pd.DataFrame:
     window (after-hours + premarket + next session); rth_* columns use the
     regular session only, for comparison."""
     df = store.outcomes(since)
+    if not df.empty:
+        df = df[df["result_05"] != "missing_data"]
     if df.empty:
         return df
     hit = lambda col: df[col].fillna("").str.startswith("target")  # noqa: E731

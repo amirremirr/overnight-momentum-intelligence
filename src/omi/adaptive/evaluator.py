@@ -59,10 +59,10 @@ class Finding:
 
 @dataclass
 class Evaluation:
-    period_start: str
-    period_end: str
+    period_start: str          # first session NEW since the previous report
+    period_end: str            # last session with outcomes
     strategy_version: str
-    n_sessions: int
+    n_sessions: int            # new sessions in this report
     health: dict
     verdict_table: pd.DataFrame
     score_terciles: pd.DataFrame
@@ -74,16 +74,33 @@ class Evaluation:
     regime_table: pd.DataFrame
     conclusion: str
     investigate: list[str] = field(default_factory=list)
+    history_start: str = ""    # first session of the cumulative history used for statistics
+    n_history_sessions: int = 0
+    new_verdict_table: pd.DataFrame = field(default_factory=pd.DataFrame)
+    new_filter_table: pd.DataFrame = field(default_factory=pd.DataFrame)
 
 
 # --------------------------------------------------------------------------- data
+CANONICAL_RUNS = """
+    SELECT o.run_date, MAX(o.run_id) AS run_id
+    FROM observations o JOIN runs r ON r.id = o.run_id AND r.status = 'ok'
+    WHERE o.mode = 'final' GROUP BY o.run_date
+"""
+
+
 def load_dataset(store: Store) -> tuple[pd.DataFrame, pd.DataFrame]:
     """(universe, scored): every observation with an outcome; scored adds layer
-    scores, catalyst/AI fields and the intraday strategy simulation."""
-    universe = store.query("""
+    scores, catalyst/AI fields and the intraday strategy simulation.
+
+    One scan per date counts: the latest successful final run of that date (reruns
+    are preserved in the database but not double-counted)."""
+    universe = store.query(f"""
+        WITH canon AS ({CANONICAL_RUNS})
         SELECT o.*, x.gap_pct, x.mfe_pct, x.mae_pct, x.c2c_pct, x.net_c2c_pct, x.spy_c2c_pct, x.excess_c2c_pct
-        FROM observations o JOIN obs_outcomes x ON x.run_date = o.run_date AND x.symbol = o.symbol
-        WHERE o.mode = 'final' AND x.excess_c2c_pct IS NOT NULL
+        FROM observations o
+        JOIN canon ON canon.run_id = o.run_id
+        JOIN obs_outcomes x ON x.run_id = o.run_id AND x.symbol = o.symbol
+        WHERE x.status = 'ok' AND x.excess_c2c_pct IS NOT NULL
     """)
     scored = store.query("""
         SELECT c.run_date, c.symbol, c.s_price, c.s_volume, c.s_catalyst, c.s_market, c.s_risk, c.s_execution,
@@ -178,14 +195,21 @@ def evaluate(store: Store, review_cfg: dict, since: str | None = None) -> Evalua
     scored = scored[scored["strategy_version"] == base] if base != "unknown" else scored
     dates = sorted(universe["run_date"].unique())
     period = [d for d in dates if since is None or d > since]
+    new_u = universe[universe["run_date"].isin(period)]
+    new_s = scored[scored["run_date"].isin(period)]
+    missing = store.query("SELECT COUNT(*) n FROM obs_outcomes WHERE status = 'missing_data'")["n"].iloc[0]
     health = {
-        "sessions_with_outcomes": len(dates),
-        "sessions_this_period": len(period),
-        "observations": int(len(universe)),
-        "scored": int(len(scored)),
-        "candidates": int((scored["verdict"] == "Candidate").sum()) if len(scored) else 0,
+        "new_sessions": len(period),
+        "new_observations": int(len(new_u)),
+        "new_scored": int(len(new_s)),
+        "new_candidates": int((new_s["verdict"] == "Candidate").sum()) if len(new_s) else 0,
+        "history_sessions": len(dates),
+        "history_observations": int(len(universe)),
+        "history_scored": int(len(scored)),
+        "history_candidates": int((scored["verdict"] == "Candidate").sum()) if len(scored) else 0,
         "failed_runs": int((runs["status"] == "error").sum()),
-        "pending_outcomes": len(store.pending_observation_dates()),
+        "pending_outcomes": store.pending_observation_count(),
+        "missing_data_outcomes": int(missing),
         "unverified_news_share": float((scored["news_relevance"].isin(["unverified", "rejected"])).mean()) if len(scored) else 0.0,
         "ai_spend_month_usd": round(store.llm_spend_this_month(), 4),
     }
@@ -229,15 +253,22 @@ def evaluate(store: Store, review_cfg: dict, since: str | None = None) -> Evalua
 
     worth = [f for f in factors + groups + filters if f.label == "worth investigating"]
     investigate = [f"{f.name} ({'IC' if f.kind == 'factor' else 'diff'} {f.effect:+.3f}, t {f.t:+.1f}, {f.n_days} days)" for f in worth]
-    if not health["observations"]:
+    if not health["history_observations"]:
         conclusion = "No completed outcomes yet. No strategy change recommended."
     elif not worth:
         conclusion = "Insufficient evidence. No strategy change recommended."
     else:
         conclusion = (f"No change applied (observe-and-report stage). {len(worth)} finding(s) passed the evidence "
                       "bar and are worth testing as challengers once Stage 3 exists.")
+    nv = _table(new_s, "verdict") if len(new_s) else pd.DataFrame()
+    nu = new_u.copy()
+    if len(nu):
+        nu["filter_group"] = np.where(nu["stage"] == "scored", "scored (passed filters)", nu["reject_reason"].fillna("passed filters, not scored"))
+    nf = _table(nu, "filter_group") if len(nu) else pd.DataFrame()
     return Evaluation(
-        period_start=period[0] if period else (dates[0] if dates else ""), period_end=dates[-1] if dates else "",
+        period_start=period[0] if period else "", period_end=dates[-1] if dates else "",
+        history_start=dates[0] if dates else "", n_history_sessions=len(dates),
+        new_verdict_table=nv, new_filter_table=nf,
         strategy_version=version, n_sessions=len(period), health=health, verdict_table=vt, score_terciles=terciles,
         factors=factors, groups=groups, filters=filters, filter_table=filter_table, pct_table=pct_table,
         regime_table=regime_table, conclusion=conclusion, investigate=investigate,
@@ -245,7 +276,10 @@ def evaluate(store: Store, review_cfg: dict, since: str | None = None) -> Evalua
 
 
 def sessions_since_last_evaluation(store: Store) -> int:
+    """New trading sessions with resolved outcomes (canonical scans only) since the last report."""
     last = store.last_evaluation_end()
-    q = "SELECT COUNT(DISTINCT run_date) n FROM obs_outcomes" + (" WHERE run_date > ?" if last else "")
+    q = f"""WITH canon AS ({CANONICAL_RUNS})
+            SELECT COUNT(DISTINCT canon.run_date) n FROM canon
+            JOIN obs_outcomes x ON x.run_id = canon.run_id AND x.status = 'ok'""" + (" WHERE canon.run_date > ?" if last else "")
     df = store.query(q, (last,) if last else ())
     return int(df["n"].iloc[0]) if not df.empty else 0

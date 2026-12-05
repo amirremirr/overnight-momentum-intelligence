@@ -28,6 +28,12 @@ The calendar triggers a review. It never forces a change.
 - Every run stores the version, a hash of the settings and the git commit. If a strategy setting is edited without bumping the version, runs are labelled `<version>+modified` and the evaluator leaves them out, so results from different rules never mix.
 - To change the strategy: edit the settings, bump `strategy.version` (e.g. 1.0 -> 1.1), freeze it, and record the reason in the note.
 
+## Runs, reruns and completeness
+
+- **Each scan has its own `run_id`.** Observations and their outcomes are keyed by it, so a second scan of the same day is stored alongside the first and never replaces it.
+- **One scan per date counts.** The evaluator uses the latest successful final scan of each date, so reruns are kept but not double-counted.
+- **Outcomes are completed stock by stock.** A run stays pending until every observation has an outcome. If a stock's price data is missing it is retried on later runs. After `review.outcome_grace_days` (3) past the next close it gets a terminal `missing_data` row, which never enters the statistics and is counted in the report's health line.
+
 ## What is recorded (knowable at scan time only)
 
 `observations` (one row per stock per scan):
@@ -46,6 +52,8 @@ The calendar triggers a review. It never forces a change.
 - **Fixed horizon:** the return one hour after the next open.
 
 ## How the evaluator judges evidence
+
+- **New versus cumulative.** Each report states two things separately: what is new since the previous report (sessions, observations, results by verdict for those sessions) and the full history the statistics are computed on (all sessions of the current strategy version). The workbook marks them with `NEW_` and `ALL_` sheet prefixes. Findings are cumulative by design: five sessions alone can't establish anything.
 
 - **Days, not stocks, are the unit of evidence.** Stocks on the same day share one market shock. Factors use the daily rank correlation with the outcome (IC), averaged over days. Groups and filters use the daily difference against the rest.
 - **The bar for "worth investigating":**

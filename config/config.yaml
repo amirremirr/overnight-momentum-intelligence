@@ -83,9 +83,11 @@ llm_check:
   # per headline, hard monthly budget. If the key is missing, the budget is used up
   # or the call fails, the scan simply runs on the rules alone.
   enabled: true
-  model: gpt-4.1-nano            # cheapest non-reasoning OpenAI model; keep prices below in sync
-  price_input_per_million: 0.10  # USD, used only for the budget counter
-  price_output_per_million: 0.40
+  model: gpt-5.6-luna            # OpenAI's low-cost tier (gpt-4.1-nano was retired Oct 23, 2026)
+  fallback_models: [gpt-5.4-nano]   # tried if the main model is unavailable to the key
+  reasoning_effort: none         # Luna accepts none/low/medium/...; "none" keeps output short and cheap
+  price_input_per_million: 0.20  # USD, used only for the budget counter
+  price_output_per_million: 1.20
   max_items: 12                  # only the top-scored stocks' headlines are checked
   monthly_budget_usd: 1.00
 

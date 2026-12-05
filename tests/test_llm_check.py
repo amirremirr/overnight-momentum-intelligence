@@ -14,13 +14,14 @@ from omi.timeutil import ET
 
 T0 = datetime(2026, 12, 3, 16, 0, tzinfo=ET)
 FRESH = T0 + timedelta(hours=15)
-CFG = {"model": "gpt-4.1-nano", "max_items": 3, "monthly_budget_usd": 1.0,
+CFG = {"model": "gpt-4.1-mini", "max_items": 3, "monthly_budget_usd": 1.0,
        "price_input_per_million": 0.10, "price_output_per_million": 0.40}
 
 
 class FakeResp:
-    def __init__(self, results, status=200):
+    def __init__(self, results, status=200, text=""):
         self.status_code = status
+        self.text = text
         self._data = {
             "choices": [{"message": {"content": json.dumps({"results": results})}}],
             "usage": {"prompt_tokens": 1000, "completion_tokens": 200},
@@ -76,9 +77,28 @@ def test_failure_falls_back_to_rules(tmp_path, monkeypatch):
     assert NewsChecker("k", CFG, Store(tmp_path / "x.sqlite")).check(items(2)) == {}
 
 
-def test_reasoning_model_uses_minimal_effort(tmp_path, calls):
-    NewsChecker("k", {**CFG, "model": "gpt-5-nano"}, Store(tmp_path / "x.sqlite")).check(items(1))
-    assert calls[0]["reasoning_effort"] == "minimal" and "temperature" not in calls[0]
+def test_reasoning_model_sends_configured_effort(tmp_path, calls):
+    NewsChecker("k", {**CFG, "model": "gpt-5.6-luna", "reasoning_effort": "none"}, Store(tmp_path / "x.sqlite")).check(items(1))
+    assert calls[0]["reasoning_effort"] == "none" and "temperature" not in calls[0]
+
+
+def test_retired_model_falls_back_and_bad_effort_is_dropped(tmp_path, monkeypatch):
+    sent = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        sent.append((json["model"], json.get("reasoning_effort")))
+        if json["model"] == "old-model":
+            return FakeResp([], status=404, text='{"error": {"code": "model_not_found"}}')
+        if json.get("reasoning_effort") == "minimal":
+            return FakeResp([], status=400, text="Unsupported value: 'reasoning_effort' does not support 'minimal'")
+        items_ = __import__("json").loads(json["messages"][1]["content"])
+        return FakeResp([{"id": it["id"], "about_company": "yes", "impact": "neutral", "event": "other", "reason": "r"} for it in items_])
+
+    monkeypatch.setattr(llm_mod.requests, "post", fake_post)
+    cfg = {**CFG, "model": "old-model", "fallback_models": ["gpt-5.6-luna"], "reasoning_effort": "minimal"}
+    out = NewsChecker("k", cfg, Store(tmp_path / "x.sqlite")).check(items(1))
+    assert len(out) == 1
+    assert sent == [("old-model", None), ("gpt-5.6-luna", "minimal"), ("gpt-5.6-luna", None)]
 
 
 # ------------------------------------------------------------------ reconciliation

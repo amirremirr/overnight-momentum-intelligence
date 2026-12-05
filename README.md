@@ -28,7 +28,7 @@ It is a decision-support tool. It never places orders.
 
 **Earnings headlines are resolved by direction.** A beat or raised guidance is positive. A miss, a guidance cut or a warning is negative. A headline with both, like "beats but cuts outlook", is mixed. Results with no direction words are "unclear". A positive headline can't hide a fresh negative one: the conflict caps the catalyst score and is named in the report.
 
-**Optional AI news check (OpenAI, a few cents a month).** If the `OPENAI_API_KEY` secret is set, the scan sends one batched request covering the headlines of the 12 top-scored stocks to `gpt-4.1-nano`. For each headline the model answers two questions: is it really about this company, and is it good, bad, mixed or neutral for the stock? The rules engine stays in charge:
+**Optional AI news check (OpenAI, a few cents a month).** If the `OPENAI_API_KEY` secret is set, the scan sends one batched request covering the headlines of the 12 top-scored stocks to `gpt-5.6-luna`. For each headline the model answers two questions: is it really about this company, and is it good, bad, mixed or neutral for the stock? The rules engine stays in charge:
 - the model can reject a headline as being about another company, which also cancels any veto that headline caused;
 - it can downgrade or dispute what the rules read;
 - it can flag bad news the rules missed (e.g. a customer leaving);

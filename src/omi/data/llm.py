@@ -71,18 +71,62 @@ def cache_key(model: str, symbol: str, headline: str, summary: str) -> str:
 class NewsChecker:
     def __init__(self, api_key: str, cfg: dict, store):
         self.key = api_key
-        self.model = cfg.get("model", "gpt-4.1-nano")
+        self.model = cfg.get("model", "gpt-5.6-luna")
+        self.fallback_models = list(cfg.get("fallback_models") or [])
+        self.reasoning_effort = cfg.get("reasoning_effort", "none")
         self.max_items = int(cfg.get("max_items", 12))
         self.budget = float(cfg.get("monthly_budget_usd", 1.0))
-        self.price_in = float(cfg.get("price_input_per_million", 0.10))
-        self.price_out = float(cfg.get("price_output_per_million", 0.40))
+        self.price_in = float(cfg.get("price_input_per_million", 0.20))
+        self.price_out = float(cfg.get("price_output_per_million", 1.20))
         self.store = store
         self.base_url = cfg.get("base_url", "https://api.openai.com/v1")
+        self.last_error = ""
 
-    @property
-    def reasoning_model(self) -> bool:
-        m = self.model.lower()
-        return m.startswith(("o1", "o3", "o4")) or (m.startswith("gpt-5") and "chat" not in m) or m.startswith("gpt-6")
+    @staticmethod
+    def is_reasoning(model: str) -> bool:
+        m = model.lower()
+        return m.startswith(("o1", "o3", "o4", "gpt-6")) or (m.startswith("gpt-5") and "chat" not in m)
+
+    def _body(self, model: str, messages: list, n: int, effort: str | None) -> dict:
+        body = {
+            "model": model,
+            "messages": messages,
+            "response_format": {"type": "json_schema", "json_schema": {"name": "news_check", "strict": True, "schema": SCHEMA}},
+        }
+        if self.is_reasoning(model):
+            if effort:
+                body["reasoning_effort"] = effort
+            body["max_completion_tokens"] = 600 + 80 * n   # headroom so reasoning cannot starve the answer
+        else:
+            body["temperature"] = 0
+            body["max_completion_tokens"] = 60 + 50 * n
+        return body
+
+    def _post(self, messages: list, n: int) -> tuple[dict, str]:
+        """Try the configured model, then the fallbacks. A retired/unavailable model
+        (404, or 400 naming the model) moves on; an unsupported reasoning_effort is
+        retried once without it."""
+        for model in [self.model] + self.fallback_models:
+            effort = self.reasoning_effort
+            for _ in range(2):
+                r = requests.post(
+                    f"{self.base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {self.key}"},
+                    json=self._body(model, messages, n, effort),
+                    timeout=60,
+                )
+                if r.status_code == 200:
+                    return r.json(), model
+                text = (getattr(r, "text", "") or "")[:300]
+                self.last_error = f"{model}: HTTP {r.status_code} {text}"
+                log.warning("LLM request failed: %s", self.last_error)
+                if r.status_code == 400 and "reasoning" in text.lower() and effort:
+                    effort = None
+                    continue
+                break
+            if r.status_code in (401, 429) or r.status_code >= 500:
+                break   # key, quota or outage problem: another model will not help
+        raise RuntimeError(self.last_error or "LLM request failed")
 
     def check(self, items: list[dict]) -> dict[str, LlmVerdict]:
         """items: [{symbol, company, headline, summary}] -> {symbol: verdict}. Never raises."""
@@ -106,32 +150,15 @@ class NewsChecker:
              "headline": it["headline"][:200], "summary": (it.get("summary") or "")[:350]}
             for _, it in todo
         ]
-        body = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": SYSTEM},
-                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-            ],
-            "response_format": {"type": "json_schema", "json_schema": {"name": "news_check", "strict": True, "schema": SCHEMA}},
-        }
-        if self.reasoning_model:
-            body["reasoning_effort"] = "minimal"
-            body["max_completion_tokens"] = 400 + 80 * len(todo)
-        else:
-            body["temperature"] = 0
-            body["max_completion_tokens"] = 60 + 50 * len(todo)
+        messages = [
+            {"role": "system", "content": SYSTEM},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ]
         try:
-            r = requests.post(
-                f"{self.base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {self.key}"},
-                json=body,
-                timeout=60,
-            )
-            r.raise_for_status()
-            data = r.json()
+            data, used = self._post(messages, len(todo))
             usage = data.get("usage", {}) or {}
             cost = (usage.get("prompt_tokens", 0) * self.price_in + usage.get("completion_tokens", 0) * self.price_out) / 1e6
-            self.store.log_llm_usage(self.model, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0), cost)
+            self.store.log_llm_usage(used, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0), cost)
             content = data["choices"][0]["message"].get("content") or ""
             results = json.loads(content).get("results", [])
         except Exception as exc:  # noqa: BLE001
@@ -145,5 +172,6 @@ class NewsChecker:
             v = LlmVerdict(r["about_company"], r["impact"], r["event"], r["reason"][:120])
             self.store.put_llm_cache(k, v.__dict__)
             out[it["symbol"]] = v
-        log.info("LLM news check: %d sent, %d answered in total, cost $%.5f", len(todo), len(out), cost)
+        log.info("LLM news check (%s): %d sent, %d answered in total, cost $%.5f, tokens %s/%s",
+                 used, len(todo), len(out), cost, usage.get("prompt_tokens"), usage.get("completion_tokens"))
         return out

@@ -316,7 +316,8 @@ def run_followup(cfg: Config, md, fund, store: Store, now: datetime, checker="au
         a, prof = assessments[s]
         news_line = ""
         if a.fresh and a.headline:
-            news_line = f"{a.headline} ({a.source}, {to_et(a.published).strftime('%H:%M ET')})"
+            src = f"{a.source}, " if a.source else ""
+            news_line = f"{a.headline} ({src}{to_et(a.published).strftime('%H:%M ET')})"
         item = FollowupItem(
             symbol=s, verdict=r["verdict"], score=r["score"], entry_close=c,
             premarket=lv.price if (lv and gap is not None) else None, premarket_time=ptime,

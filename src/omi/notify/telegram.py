@@ -65,6 +65,20 @@ class Telegram:
                 )
                 r.raise_for_status()
 
+    def send_photo(self, path: Path, caption: str = "") -> None:
+        """Send a JPG as a photo (shown inline). Falls back to a document if Telegram
+        rejects the photo (e.g. size limits)."""
+        with open(path, "rb") as fh:
+            r = requests.post(
+                f"{self.base}/sendPhoto",
+                data={"chat_id": self.chat_id, "caption": caption[:1000]},
+                files={"photo": (path.name, fh, "image/jpeg")},
+                timeout=60,
+            )
+        if r.status_code != 200:
+            log.warning("sendPhoto failed (%s): %s; sending as a file", r.status_code, r.text[:200])
+            self.send_document(path, caption)
+
     def send_document(self, path: Path, caption: str = "") -> None:
         with open(path, "rb") as fh:
             r = requests.post(

@@ -123,6 +123,8 @@ llm_check:
 
 notify:
   telegram: true
+  image: true                    # report card (JPG) for the closing scan and morning check; rendered, sent, deleted
+  text: true                     # also send the full text report (has clickable news links); set false for image only
   email: false                   # needs SMTP_* secrets
   attach_excel: true             # attach the Excel export to the final report
 

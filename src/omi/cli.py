@@ -23,6 +23,7 @@ from pathlib import Path
 
 from .config import Config, load_config
 from .export import export_excel
+from .notify import image as image_cards
 from .notify import report
 from .notify.email import send_email
 from .notify.telegram import Telegram
@@ -58,17 +59,36 @@ class Notifier:
         self.tg = Telegram(s.telegram_token, s.telegram_chat_id) if (n.get("telegram") and s.telegram_token and s.telegram_chat_id) else None
         self.email = bool(n.get("email") and s.smtp_host)
 
-    def send(self, text: str, subject: str, attachment: Path | None = None, force_attach: bool = False) -> None:
+    def send(self, text: str, subject: str, attachment: Path | None = None, force_attach: bool = False,
+             image=None, caption: str = "") -> None:
+        """Deliver a report. `image` is an optional callable(path) -> path that draws
+        the report card; it is rendered into a temporary folder, sent, and deleted
+        with the folder (never written to the repo, the data branch or artifacts)."""
+        n = self.cfg["notify"]
+        want_image = image is not None and n.get("image", True)
+        want_text = n.get("text", True) or not want_image
         if self.dry_run or (self.tg is None and not self.email):
             print(report_to_plain(text))
+            if want_image:
+                with tempfile.TemporaryDirectory(prefix="omi_card_") as tmp:
+                    p = image(Path(tmp) / "omi_report.jpg")
+                    print(f"[report card rendered: {p.stat().st_size // 1024} KB, deleted]")
             if not self.dry_run:
                 log.warning("No notification channel configured; printed report instead")
             return
         errors = []
         if self.tg:
+            if want_image:
+                try:
+                    with tempfile.TemporaryDirectory(prefix="omi_card_") as tmp:
+                        self.tg.send_photo(image(Path(tmp) / "omi_report.jpg"), caption or subject)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("report card failed, sending text only: %s", exc)
+                    want_text = True
             try:
-                self.tg.send(text)
-                if attachment and (force_attach or self.cfg["notify"].get("attach_excel")):
+                if want_text:
+                    self.tg.send(text)
+                if attachment and (force_attach or n.get("attach_excel")):
                     self.tg.send_document(attachment, caption=subject)
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"telegram: {exc}")
@@ -126,7 +146,10 @@ def cmd_scan(cfg, md, fund, store, notifier, now, mode) -> None:
             res.rows = strong
         xlsx = export_excel(store, cfg.export_dir, res.run_date) if mode == "final" else None
         subject = f"OMI {'closing scan' if mode == 'final' else 'early alert'} {res.run_date}"
-        notifier.send(report.scan_report(res, cfg.raw), subject, xlsx)
+        picks = [f"{r['symbol']} {r['score']:.0f}" for r in res.rows if r["verdict"] == "Candidate"]
+        caption = f"{'Closing scan' if mode == 'final' else 'Early alert'} {res.session.day:%a %d %b}: " + (", ".join(picks) or "no candidate")
+        notifier.send(report.scan_report(res, cfg.raw), subject, xlsx,
+                      image=lambda p: image_cards.scan_card(res, cfg.raw, p), caption=caption)
     except Exception:
         store.finish_run(run_id, "error", notes=traceback.format_exc()[-1500:])
         raise
@@ -139,7 +162,10 @@ def cmd_followup(cfg, md, fund, store, notifier, now) -> None:
         store.finish_run(run_id, "skipped", notes="no trading day or no prior scan")
         return
     store.finish_run(run_id, "ok")
-    notifier.send(report.followup_report(fr, cfg.raw), f"OMI morning check {fr.today}")
+    alerts = [i.symbol for i in fr.items if ";" in i.status or "Below" in i.status]
+    caption = f"Morning check {fr.today}" + (f": check {', '.join(alerts)}" if alerts else "")
+    notifier.send(report.followup_report(fr, cfg.raw), f"OMI morning check {fr.today}",
+                  image=lambda p: image_cards.followup_card(fr, cfg.raw, p), caption=caption)
 
 
 def cmd_outcomes(cfg, md, store, notifier, now) -> None:

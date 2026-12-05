@@ -78,6 +78,15 @@ PYTHONPATH=src python -m omi scan --mode final --force --dry-run   # prints inst
 python -m pytest -q
 ```
 
+## Report cards (JPG)
+
+The closing scan and the morning check also arrive as one image in Telegram, sent before the text report. The closing card shows:
+- the market strip and leading and lagging sectors;
+- each candidate with its score, key numbers, six score bars, why it qualifies, the news, the AI check, the risks and the price levels;
+- the watch and avoid lists, and the next-session calendar.
+
+The morning card shows the premarket gaps, alerts and how the previous picks did. The image is drawn in a temporary folder on the GitHub runner, sent, and deleted. It is never committed, pushed to the data branch or kept as an artifact. In `config.yaml`, `notify.image` and `notify.text` switch each part on or off (`text: false` sends the image only).
+
 ## Learning framework (observe, evaluate, then maybe change)
 
 Strategy v1.0 is frozen in `config/strategy_versions/v1.0.yaml`. Every scan records every stock it examined, including the ones it rejected and why. After the next session it records what each of them did. Every 5 trading days an evaluation report arrives in Telegram with a workbook. It shows whether the score ranks stocks, which factors, categories and filters go with better or worse results (net of costs, relative to SPY) and how strong the evidence is. It changes nothing: the normal conclusion is "Insufficient evidence. No strategy change recommended." Details, and the rules for future changes, are in [docs/ADAPTIVE_FRAMEWORK.md](docs/ADAPTIVE_FRAMEWORK.md).
